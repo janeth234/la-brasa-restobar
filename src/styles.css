@@ -462,3 +462,8 @@ tr.inactivo td { opacity: .5 }
 .cli-top .cli-marca > div { display: flex; flex-direction: column; line-height: 1.25 }
 .ticket-logo { display: flex; justify-content: center; margin-bottom: 4px }
 .qr-nombre { display: inline-flex; align-items: center; justify-content: center; gap: 6px }
+
+/* Elegir sonido de alertas */
+.top select.tono { background: transparent; color: inherit; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 999px; padding: 8px 12px; font: inherit; font-size: 14px }
+.top select.tono option { color: #1f1c18 }
+.tono-mozo { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 14px; background: var(--bg); color: var(--ink) }

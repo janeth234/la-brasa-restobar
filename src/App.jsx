@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { EMISOR, MESAS, ROLES } from "./data.js";
 import { usePOS } from "./usePOS.js";
-import { useAlertasMozo } from "./useAlertasMozo.js";
+import { useAlertasMozo, SONIDOS } from "./useAlertasMozo.js";
 import Logo from "./components/Logo.jsx";
 import VistaMozo from "./vistas/Mozo.jsx";
 import VistaCocina from "./vistas/Cocina.jsx";
@@ -92,6 +92,11 @@ export default function App() {
           </span>
           <button className={"tab sonido" + (alertas.sonido ? " on-sonido" : "")} onClick={alertas.sonido ? alertas.desactivarSonido : alertas.activarSonido}
             title="Sonido de alertas">{alertas.sonido ? "Sonido: sí" : "Activar sonido"}</button>
+          {alertas.sonido && (
+            <select className="tono" value={alertas.tono} onChange={(e) => alertas.cambiarTono(e.target.value)} aria-label="Tipo de sonido" title="Elige el sonido (se escucha al elegirlo)">
+              {Object.entries(SONIDOS).map(([k, s]) => <option key={k} value={k}>{s.nombre}</option>)}
+            </select>
+          )}
           <button className="tab" onClick={pos.salir}>Salir</button>
         </nav>
       </header>

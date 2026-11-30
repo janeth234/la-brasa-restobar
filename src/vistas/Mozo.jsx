@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { MESAS } from "../data.js";
 import { soles, calcularTotales, consolidar, minutosDesde, categoriasDe } from "../utils.js";
 import { ESTADOS_MESA, estadoMesa } from "../logica.js";
+import { SONIDOS } from "../useAlertasMozo.js";
 
 /* Vista del mozo: alertas (pedidos listos, pedidos por QR, llamados) y toma de pedidos en mesa */
 export default function VistaMozo({ pos, alertas }) {
@@ -59,6 +60,9 @@ export default function VistaMozo({ pos, alertas }) {
           <h2>Alertas del mozo {alertas.alertas.length > 0 && <span className="badge">{alertas.alertas.length}</span>}</h2>
           {alertas.sonido
             ? <span className="pa-sonido"><span className="ok">Sonido activado</span>
+                <select className="tono-mozo" value={alertas.tono} onChange={(e) => alertas.cambiarTono(e.target.value)} aria-label="Tipo de sonido">
+                  {Object.entries(SONIDOS).map(([k, s]) => <option key={k} value={k}>{s.nombre}</option>)}
+                </select>
                 <button className="btn chico" onClick={alertas.probar}>Probar</button>
                 <button className="btn chico" onClick={alertas.desactivarSonido}>Silenciar</button></span>
             : <button className="btn primario corto" onClick={alertas.activarSonido}>Activar alertas con sonido</button>}

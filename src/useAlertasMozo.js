@@ -12,21 +12,31 @@ import { useState, useEffect, useRef } from "react";
 const leer = (k, def) => { try { const v = localStorage.getItem(k); return v === null ? def : JSON.parse(v); } catch (e) { return def; } };
 const guardar = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* sin storage */ } };
 
+/* Sonidos de alerta (se generan en el navegador, no necesitan archivos).
+   Cada uno: forma de onda, notas en Hz [normal] y [urgente], separación y duración de cada nota (s), volumen. */
+export const SONIDOS = {
+  campanita: { nombre: "Campanita", onda: "sine", normal: [660, 880], urgente: [880, 1175, 880, 1175], paso: 0.18, dura: 0.16, vol: 0.35 },
+  timbre:    { nombre: "Timbre (ding-dong)", onda: "triangle", normal: [784, 523], urgente: [784, 523, 784, 523], paso: 0.42, dura: 0.4, vol: 0.45 },
+  pitido:    { nombre: "Pitido fuerte", onda: "square", normal: [1000, 1000], urgente: [1000, 1000, 1000, 1000, 1000], paso: 0.14, dura: 0.09, vol: 0.18 },
+  cocina:    { nombre: "Campana de cocina", onda: "sine", normal: [1568, 2093], urgente: [1568, 2093, 1568, 2093, 2637], paso: 0.12, dura: 0.5, vol: 0.3 },
+  sirena:    { nombre: "Sirena (muy fuerte)", onda: "sawtooth", normal: [600, 900, 600], urgente: [600, 900, 600, 900, 600, 900], paso: 0.22, dura: 0.21, vol: 0.15 },
+};
 let audio = null;
-function sonar(urgente) {
+let tonoActual = (() => { try { const v = JSON.parse(localStorage.getItem("pos_alertas_tono")); return SONIDOS[v] ? v : "campanita"; } catch (e) { return "campanita"; } })();
+function sonar(urgente, tono = tonoActual) {
   try {
     audio = audio || new (window.AudioContext || window.webkitAudioContext)();
     if (audio.state === "suspended") audio.resume();
-    const notas = urgente ? [880, 1175, 880, 1175] : [660, 880];
-    notas.forEach((f, i) => {
+    const s = SONIDOS[tono] || SONIDOS.campanita;
+    (urgente ? s.urgente : s.normal).forEach((f, i) => {
       const o = audio.createOscillator(), g = audio.createGain();
-      const t = audio.currentTime + i * 0.18;
-      o.type = "sine"; o.frequency.value = f;
+      const t = audio.currentTime + i * s.paso;
+      o.type = s.onda; o.frequency.value = f;
       g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.35, t + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+      g.gain.exponentialRampToValueAtTime(s.vol, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + s.dura);
       o.connect(g).connect(audio.destination);
-      o.start(t); o.stop(t + 0.17);
+      o.start(t); o.stop(t + s.dura + 0.01);
     });
   } catch (e) { /* el navegador no permite sonido */ }
   try { if (navigator.vibrate) navigator.vibrate(urgente ? [250, 120, 250, 120, 250] : [200]); } catch (e) { /* nada */ }
@@ -122,5 +132,12 @@ export function useAlertasMozo(pos, activo, rol = "mozo") {
     return () => window.removeEventListener("pointerdown", desbloquear);
   }, [sonido]);
 
-  return { alertas, sonido, activarSonido, desactivarSonido, probar: () => sonar(true) };
+  const [tono, setTono] = useState(tonoActual);
+  const cambiarTono = (t) => {
+    if (!SONIDOS[t]) return;
+    tonoActual = t; setTono(t); guardar("pos_alertas_tono", t);
+    sonar(true, t);   // se escucha al elegirlo
+  };
+
+  return { alertas, sonido, activarSonido, desactivarSonido, probar: () => sonar(true), tono, cambiarTono };
 }
