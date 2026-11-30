@@ -1,6 +1,6 @@
 # Base de datos — La Brasa Restobar (PostgreSQL / Supabase, 3FN)
 
-**20 tablas** en Tercera Forma Normal, **6 vistas** que calculan los importes, y seguridad para Supabase (RLS activo y sin acceso público por la API).
+**24 tablas** en Tercera Forma Normal, **6 vistas** que calculan los importes, y seguridad para Supabase (RLS activo y sin acceso público por la API).
 
 | Archivo | Para qué |
 |---|---|
@@ -29,6 +29,7 @@ erDiagram
     PEDIDOS_WEB       |o--o| COMANDAS           : "se cocina como"
     DISTRITOS_REPARTO |o--o{ PEDIDOS_WEB        : "se entrega en"
     MESAS             ||--o{ SOLICITUDES        : avisa
+    ESTADOS_MESA      ||--o{ MESAS              : "estado actual"
     ESTADOS_COMANDA   ||--o{ COMANDAS           : estado
     COMANDAS          ||--|{ COMANDA_ITEMS      : contiene
     PRODUCTOS         ||--o{ COMANDA_ITEMS      : "se vende en"
@@ -36,6 +37,11 @@ erDiagram
     PRODUCTOS         ||--o| PRODUCTO_FOTOS     : tiene
     PRODUCTOS         ||--o{ PRODUCTO_ETIQUETAS : "etiquetada"
     ETIQUETAS         ||--o{ PRODUCTO_ETIQUETAS : "se usa en"
+    ROLES             ||--o{ USUARIOS           : "da acceso a"
+    CLIENTES_WEB      |o--o{ PEDIDOS_WEB        : "hace"
+    DISTRITOS_REPARTO |o--o{ CLIENTES_WEB       : "vive en"
+    CLIENTES          |o--o{ CLIENTES_WEB       : "factura con"
+    TIPOS_COMPROBANTE |o--o{ CLIENTES_WEB       : "prefiere"
 
     TIPOS_DOCUMENTO {
         char codigo PK "1 DNI, 6 RUC"
@@ -59,6 +65,8 @@ erDiagram
     MESAS {
         smallint id PK
         boolean activa
+        varchar estado FK
+        timestamptz estado_desde
     }
     CATEGORIAS {
         int id PK
@@ -126,9 +134,40 @@ erDiagram
         varchar nombre UK
         boolean activo
     }
+    ESTADOS_MESA {
+        varchar codigo PK "libre, ocupada, cancelada, reservada"
+        varchar descripcion
+        smallint orden UK
+    }
+    ROLES {
+        varchar codigo PK "admin, caja, cocina, mozo, delivery"
+        varchar nombre UK
+    }
+    USUARIOS {
+        int id PK
+        varchar usuario UK
+        varchar nombre
+        varchar rol FK
+        varchar clave_hash "scrypt + sal"
+        boolean activo
+        timestamptz creado
+    }
+    CLIENTES_WEB {
+        int id PK
+        char telefono UK
+        varchar nombre
+        varchar pin_hash "scrypt + sal"
+        smallint distrito_id FK
+        varchar direccion
+        varchar referencia
+        char tipo_comprobante FK
+        int cliente_id FK
+        timestamptz creado
+    }
     PEDIDOS_WEB {
         varchar id PK
         char codigo UK "para el seguimiento"
+        int cliente_web_id FK "NULL si no guardó sus datos"
         varchar tipo_entrega "delivery o recojo"
         varchar nombre_contacto
         char telefono
@@ -175,6 +214,12 @@ erDiagram
 
 **Pedidos por internet:** un `pedidos_web` guarda los datos de entrega (dependen del pedido, no del cliente que factura) y se cocina como una `comanda` sin mesa. El pedido se paga al hacerlo, así que nace con su `comprobante_id` y entra directo a cocina. Estados: nuevo → preparando → listo → **en_camino** (solo delivery) → entregado.
 
+**Estado de las mesas:** cuando llega un pedido la mesa pasa a `ocupada`; al cobrar toda la cuenta, a `cancelada` (en Perú, *cancelar* = pagar). Cuando el comensal se retira, el mozo la marca `libre`. La app no deja liberar una mesa con algo por cobrar o con pedidos aún en cocina. El estado depende solo de la mesa, por eso es una columna de `mesas` con su catálogo `estados_mesa` (3FN).
+
+**Acceso por área:** cada `usuario` del personal tiene un `rol` (catálogo `roles`); la app decide qué pantallas y acciones le permite. Las claves se guardan como `clave_hash` (scrypt con sal), nunca en texto.
+
+**Clientes que guardan sus datos:** `clientes_web` guarda la dirección habitual, el PIN cifrado y, si pidió comprobante con DNI o RUC, el `cliente_id` (no repite nombre ni documento, que ya están en `clientes`). Cada `pedidos_web` apunta a su `cliente_web_id`, y así se arma el historial "Pedir de nuevo". Los datos de entrega del pedido se siguen guardando en `pedidos_web` porque son los de **ese** pedido: si el cliente cambia de dirección, sus pedidos anteriores no cambian.
+
 **Regla de negocio "primero se paga":** la restricción `comanda_pagada_para_cocina` (`CHECK (estado = 'nuevo' OR comprobante_id IS NOT NULL)`) impide, en la propia base de datos, que una comanda avance en cocina sin estar pagada.
 
 ---
@@ -187,7 +232,8 @@ erDiagram
 | `tipos_comprobante` | `codigo` | Catálogo 01 SUNAT: Factura (01), Boleta (03) | — |
 | `metodos_pago` | `id` | Efectivo, Tarjeta, Yape, Plin | — |
 | `estados_comanda` | `codigo` | nuevo → preparando → listo → entregado | — |
-| `mesas` | `id` | Número de mesa | — |
+| `estados_mesa` | `codigo` | Libre, Ocupada, Cuenta cancelada (pagó, por liberar), Reservada | — |
+| `mesas` | `id` | Número de mesa, su **estado actual** y desde cuándo | `estado` |
 | `categorias` | `id` | Hamburguesas, Salchipapas, … | — |
 | `productos` | `id` | Carta: nombre, precio actual, disponible, activo | `categoria_id` |
 | `producto_fotos` | `producto_id` | Foto real (1 a 1) | `producto_id` |
@@ -198,7 +244,10 @@ erDiagram
 | `comprobantes` | `id` (único: serie + número) | Fecha, tasa de IGV, origen (caja/qr) | `serie`, `cliente_id` |
 | `pagos` | `id` | Monto, monto recibido, n.° de operación | `comprobante_id`, `metodo_pago_id` |
 | `distritos_reparto` | `id` | Distritos con delivery | — |
-| `pedidos_web` | `id` (único: `codigo`) | Pedido por internet: delivery o recojo, contacto y dirección | `distrito_id` |
+| `roles` | `codigo` | Áreas: Administración, Caja, Cocina, Mozo, Delivery | — |
+| `usuarios` | `id` (único: `usuario`) | Personal: nombre, clave cifrada, activo | `rol` |
+| `clientes_web` | `id` (único: `telefono`) | Cliente que guardó sus datos: PIN cifrado, dirección habitual, comprobante preferido | `distrito_id`, `tipo_comprobante`, `cliente_id` |
+| `pedidos_web` | `id` (único: `codigo`) | Pedido por internet: delivery o recojo, contacto y dirección | `distrito_id`, `cliente_web_id` |
 | `comandas` | `id` | Pedido de una **mesa** o de un **pedido web** (exactamente uno: `CHECK num_nonnulls(...) = 1`); `comprobante_id` NULL = pendiente de pago | `mesa_id`, `pedido_web_id`, `estado`, `comprobante_id` |
 | `comanda_items` | (`comanda_id`, `producto_id`) | Cantidad y precio cobrado | ambas |
 | `solicitudes` | `id` (único: mesa + tipo) | "Llama al mozo" / "pide la cuenta" | `mesa_id`, `tipo_comprobante`, `cliente_id` |
@@ -247,6 +296,8 @@ correlativos(serie, ultimo)
 | `comprobantes.mesa` dependía de las comandas cobradas | Se quitó; `comandas.comprobante_id` relaciona ambas |
 | `comanda.estado = 'pagado'` dependía de si tenía comprobante | "Pagado" significa `comprobante_id IS NOT NULL` (y "pendiente de pago", que es NULL); no se guarda como estado |
 | `productos.categoria` (texto repetido en cada producto) | Tabla `categorias` + `categoria_id` |
+| `usuarios.rol_nombre` ("Caja" repetido en cada cajero) | Catálogo `roles`; el usuario guarda solo el código |
+| `clientes_web.dni, razon_social` repetirían lo que ya está en `clientes` | `clientes_web.cliente_id` apunta a `clientes` |
 | Valores de estado y tipo de documento escritos a mano en cada fila | Catálogos `estados_comanda`, `tipos_documento`, `tipos_comprobante` |
 
 ---
@@ -293,6 +344,7 @@ SELECT ROUND(AVG(estrellas), 1) AS promedio, COUNT(*) AS resenas FROM resenas;
 ---
 
 ## 6. Seguridad (Supabase)
-- **RLS activo** en las 18 tablas, sin políticas: la API pública de Supabase no puede leer ni escribir nada.
+- **RLS activo** en las 24 tablas, sin políticas: la API pública de Supabase no puede leer ni escribir nada.
 - Se revocan los permisos de `anon` y `authenticated` en tablas y vistas; las vistas usan `security_invoker`.
 - La app se conecta como dueña de las tablas (cadena *Session pooler*), así que no la afecta RLS.
+- Claves del personal y PIN de clientes: solo el hash scrypt con sal (`scrypt$sal$hash`); ni la base ni el código guardan la clave en texto.

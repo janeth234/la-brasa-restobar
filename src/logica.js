@@ -1,5 +1,5 @@
 import { ahora, uid, calcularTotales, consolidar, montoEnLetras, validarCliente, armarCliente, soles } from "./utils.js";
-import { DISTRITOS_REPARTO, PEDIDO_MINIMO_DELIVERY, METODOS_ONLINE } from "./data.js";
+import { DISTRITOS_REPARTO, PEDIDO_MINIMO_DELIVERY, METODOS_ONLINE, MESAS } from "./data.js";
 
 /* Reglas del negocio en un solo lugar.
    Las usa el SERVIDOR (server/server.js) y también el modo demo sin servidor.
@@ -13,6 +13,7 @@ export const ESTADO_INICIAL = {
   comprobantes: [],  // boletas y facturas emitidas
   correlativos: { B001: 0, F001: 0 },
   resenas: [],       // {id, mesa, estrellas, comentario, compId, fecha}
+  mesas: {},         // {"3": {estado: "ocupada", desde}}; si una mesa no está, está libre
 };
 
 /* Regla del restobar: COCINA SOLO PREPARA LO QUE YA ESTÁ PAGADO.
@@ -20,6 +21,20 @@ export const ESTADO_INICIAL = {
    Al emitir la boleta/factura, sus comandas reciben comprobanteId y pasan a cocina. */
 export const porPagar = (c) => !c.comprobanteId;
 const porPagarDe = (e, mesa) => e.comandas.filter((c) => mesa && c.mesa === mesa && porPagar(c));
+/* ESTADO DE LAS MESAS
+   libre      -> sin clientes, lista para sentar
+   ocupada    -> con clientes (se marca sola cuando llega un pedido)
+   cancelada  -> los clientes ya cancelaron (pagaron) toda la cuenta; falta que se retiren y el mozo la libere
+   reservada  -> apartada para un cliente */
+export const ESTADOS_MESA = {
+  libre: "Libre",
+  ocupada: "Ocupada",
+  cancelada: "Cuenta cancelada",
+  reservada: "Reservada",
+};
+export const estadoMesa = (e, m) => (e.mesas && e.mesas[m] && e.mesas[m].estado) || "libre";
+const conMesa = (e, m, estado) => ({ ...(e.mesas || {}), [m]: { estado, desde: ahora() } });
+
 export const ESTADOS_VALIDOS = ["nuevo", "preparando", "listo", "en_camino", "entregado"];
 
 // Nombre y precio se toman de la carta (nunca del celular) para que nadie cambie precios
@@ -49,7 +64,8 @@ function crearComprobante(e, { items, datosCliente, pago: p = {}, origen, mesa =
   const comp = {
     id: uid(), tipo: tc, serie, numero: String(numero).padStart(8, "0"),
     fecha: ahora(), mesa, cliente: armarCliente(dc), items, ...tot, pago, origen,
-    letras: montoEnLetras(tot.total), ...(web ? { web: { codigo: web.codigo, tipo: web.tipo } } : {}),
+    letras: montoEnLetras(tot.total),
+    ...(web ? { web: { codigo: web.codigo, tipo: web.tipo, ...(web.clienteWebId ? { clienteWebId: web.clienteWebId } : {}) } } : {}),
   };
   return { comp, correlativos: { ...e.correlativos, [serie]: numero } };
 }
@@ -74,7 +90,8 @@ export function aplicar(e, { tipo, datos = {} }) {
         id: uid(), mesa, items: limpios, nota: String(nota || "").slice(0, 200),
         origen: origen === "mozo" ? "mozo" : "qr", estado: "nuevo", creado: ahora(),
       };
-      return { estado: { ...e, comandas: [...e.comandas, comanda] }, resultado: comanda };
+      const mesas = estadoMesa(e, mesa) === "ocupada" ? e.mesas : conMesa(e, mesa, "ocupada");
+      return { estado: { ...e, comandas: [...e.comandas, comanda], mesas }, resultado: comanda };
     }
     case "cambiarEstado": {
       const { id, estado } = datos;
@@ -111,6 +128,7 @@ export function aplicar(e, { tipo, datos = {} }) {
           // las comandas pagadas pasan a cocina (el cronómetro de cocina empieza al pagar)
           comandas: e.comandas.map((c) => (c.mesa === mesa && porPagar(c) ? { ...c, comprobanteId: comp.id, pagadoEn: comp.fecha } : c)),
           solicitudes: e.solicitudes.filter((s) => s.mesa !== mesa),
+          mesas: conMesa(e, mesa, "cancelada"),   // toda la cuenta quedó pagada
         },
         resultado: comp,
       };
@@ -135,7 +153,8 @@ export function aplicar(e, { tipo, datos = {} }) {
           throw new Error(`El pedido mínimo para delivery es ${soles(PEDIDO_MINIMO_DELIVERY)}.`);
       }
       if (!METODOS_ONLINE.includes(pago.metodo)) throw new Error("Elige cómo pagar: " + METODOS_ONLINE.join(", ") + ".");
-      const web = { codigo: codigoPedido(e), tipo, nombre, telefono, direccion, distrito, referencia };
+      const web = { codigo: codigoPedido(e), tipo, nombre, telefono, direccion, distrito, referencia,
+        ...(datos.clienteWebId ? { clienteWebId: datos.clienteWebId } : {}) };
       const { comp, correlativos } = crearComprobante(e, { items: limpios, datosCliente, pago, origen: "web", web });
       const comanda = {
         id: uid(), mesa: null, web, items: limpios, nota: String(nota || "").slice(0, 200),
@@ -164,6 +183,26 @@ export function aplicar(e, { tipo, datos = {} }) {
       return { estado: { ...e, productos: e.productos.filter((x) => x.id !== datos.id) } };
     case "fijarFoto":   // foto = URL (servidor) o dataURL (modo demo); null para quitarla
       return { estado: { ...e, productos: e.productos.map((x) => (x.id === datos.id ? { ...x, foto: datos.foto || null } : x)) } };
+
+    case "estadoMesa": {
+      // El mozo marca la mesa como libre, ocupada o reservada
+      const { mesa, estado } = datos;
+      if (!MESAS.includes(String(mesa))) throw new Error("Esa mesa no existe.");
+      if (!["libre", "ocupada", "reservada"].includes(estado)) throw new Error("Estado de mesa inválido.");
+      const pendientes = porPagarDe(e, mesa);
+      const enCocina = e.comandas.filter((c) => c.mesa === mesa && !porPagar(c));
+      if (estado !== "ocupada" && pendientes.length)
+        throw new Error(`La mesa ${mesa} tiene ${soles(calcularTotales(consolidar(pendientes)).total)} por cobrar. Cóbrala en caja antes de ${estado === "libre" ? "liberarla" : "reservarla"}.`);
+      if (estado !== "ocupada" && enCocina.length)
+        throw new Error(`La mesa ${mesa} aún tiene pedidos en cocina o por servir. Márcalos como entregados primero.`);
+      let mesas = { ...(e.mesas || {}) };
+      if (estado === "libre") delete mesas[mesa];
+      else mesas = conMesa(e, mesa, estado);
+      return {
+        estado: { ...e, mesas, solicitudes: estado === "libre" ? e.solicitudes.filter((s) => s.mesa !== mesa) : e.solicitudes },
+        resultado: { mesa, estado },
+      };
+    }
 
     case "reiniciar":   // borra pedidos, comprobantes y reseñas; la carta se mantiene
       return { estado: { ...ESTADO_INICIAL, productos: e.productos } };
@@ -214,5 +253,49 @@ export function vistaPedidoWeb(e, codigo) {
   };
 }
 
+/* PERMISOS POR ÁREA (los aplica el servidor): qué rol puede hacer cada acción */
+export const PERMISOS = {
+  enviarACocina: ["admin", "mozo", "caja"],
+  cambiarEstado: ["admin", "cocina", "mozo", "delivery"],
+  solicitar: ["admin", "mozo", "caja"],
+  atender: ["admin", "mozo", "caja"],
+  estadoMesa: ["admin", "mozo", "caja"],
+  emitir: ["admin", "caja"],
+  pedidoWeb: ["admin", "caja"],
+  guardarProducto: ["admin"],
+  eliminarProducto: ["admin"],
+  fijarFoto: ["admin"],
+  reiniciar: ["admin"],
+};
+// Qué cambios de estado puede hacer cada área
+const ESTADOS_POR_ROL = {
+  admin: ["preparando", "listo", "en_camino", "entregado"],
+  cocina: ["preparando", "listo", "en_camino", "entregado"],
+  mozo: ["en_camino", "entregado"],
+  delivery: ["en_camino", "entregado"],     // y solo pedidos por internet
+};
+export function puede(e, rol, { tipo, datos = {} }) {
+  if (!(PERMISOS[tipo] || []).includes(rol)) return false;
+  if (tipo === "cambiarEstado") {
+    if (!(ESTADOS_POR_ROL[rol] || []).includes(datos.estado)) return false;
+    const c = e.comandas.find((x) => x.id === datos.id);
+    if (rol === "delivery" && !(c && c.web)) return false;
+  }
+  return true;
+}
+// Lo que ve cada área: boletas, facturas y reseñas solo Administración y Caja
+export function vistaPersonal(e, rol) {
+  return rol === "admin" || rol === "caja" ? e : { ...e, comprobantes: [], resenas: [] };
+}
+
 // Acciones que un cliente puede hacer desde su celular sin clave
 export const ACCIONES_PUBLICAS = ["enviarACocina", "solicitar", "emitir", "calificar", "pedidoWeb"];
+
+/* Historial de pedidos por internet de un cliente con cuenta (para "Pedir de nuevo") */
+export function historialClienteWeb(e, clienteWebId, max = 10) {
+  return e.comprobantes
+    .filter((c) => c.web && c.web.clienteWebId === clienteWebId)
+    .slice(0, max)
+    .map((c) => ({ codigo: c.web.codigo, tipo: c.web.tipo, fecha: c.fecha, total: c.total,
+      items: c.items.map((i) => ({ id: i.id, nombre: i.nombre, cant: i.cant })) }));
+}

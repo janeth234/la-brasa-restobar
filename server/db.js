@@ -8,6 +8,18 @@ import { fileURLToPath } from "node:url";
 import { ESTADO_INICIAL } from "../src/logica.js";
 import { PRODUCTOS_INICIALES, CATEGORIAS_BASE, MESAS, IGV, DISTRITOS_REPARTO } from "../src/data.js";
 import { calcularTotales, montoEnLetras, armarCliente } from "../src/utils.js";
+import { cifrarClave } from "./seguridad.js";
+
+// Usuarios que se crean la primera vez (uno por área). Clave inicial: CLAVE_PERSONAL (o 1234).
+// Luego Administración cambia cada clave en la pestaña "Usuarios".
+const USUARIOS_INICIALES = [
+  { usuario: "admin", nombre: "Administración", rol: "admin" },
+  { usuario: "caja", nombre: "Caja", rol: "caja" },
+  { usuario: "cocina", nombre: "Cocina", rol: "cocina" },
+  { usuario: "mozo", nombre: "Mozo", rol: "mozo" },
+  { usuario: "delivery", nombre: "Delivery", rol: "delivery" },
+];
+const claveInicial = () => process.env.CLAVE_PERSONAL || "1234";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const num = (v) => (v === null || v === undefined ? v : Number(v));
@@ -90,6 +102,12 @@ async function abrirPostgres(url) {
   await transaccion(async (q) => {
     for (const m of MESAS) await q("INSERT INTO mesas (id) VALUES ($1) ON CONFLICT (id) DO NOTHING", [Number(m)]);
     for (const dz of DISTRITOS_REPARTO) await q("INSERT INTO distritos_reparto (nombre) VALUES ($1) ON CONFLICT (nombre) DO NOTHING", [dz]);
+    const { rows: [{ u }] } = await q("SELECT count(*)::int AS u FROM usuarios");
+    if (u === 0) {
+      for (const x of USUARIOS_INICIALES)
+        await q("INSERT INTO usuarios (usuario, nombre, rol, clave_hash) VALUES ($1, $2, $3, $4)", [x.usuario, x.nombre, x.rol, cifrarClave(claveInicial())]);
+      console.log("  Usuarios creados: admin, caja, cocina, mozo, delivery (clave inicial = CLAVE_PERSONAL o 1234).");
+    }
     const { rows: [{ n }] } = await q("SELECT count(*)::int AS n FROM productos");
     if (n === 0) {
       for (const c of CATEGORIAS_BASE) await idCategoria(q, c);
@@ -129,7 +147,7 @@ async function abrirPostgres(url) {
 
     // Lee lo necesario para trabajar: carta, pedidos (por pagar y en cocina), avisos, últimos comprobantes y reseñas
     async cargar() {
-      const [prod, com, sol, ser, comp, res] = await Promise.all([
+      const [prod, com, sol, ser, comp, res, mes] = await Promise.all([
         pool.query(`
           SELECT p.id, c.nombre AS categoria, p.nombre, p.descripcion, p.precio, p.disponible,
                  p.dibujo, p.color_1, p.color_2, p.color_3, pf.version AS foto_version,
@@ -159,7 +177,7 @@ async function abrirPostgres(url) {
           FROM solicitudes s LEFT JOIN clientes cl ON cl.id = s.cliente_id ORDER BY s.creado`),
         pool.query("SELECT serie, ultimo_numero FROM series"),
         pool.query(`
-          SELECT v.id, v.serie, v.numero, v.tipo_comprobante, v.fecha_emision, v.mesa_id, v.origen, v.codigo_web, v.tipo_entrega,
+          SELECT v.id, v.serie, v.numero, v.tipo_comprobante, v.fecha_emision, v.mesa_id, v.origen, v.codigo_web, v.tipo_entrega, v.cliente_web_id,
                  v.tipo_documento, v.numero_documento, v.cliente, v.direccion,
                  mp.nombre AS metodo, pg.monto, pg.monto_recibido, pg.numero_operacion,
                  COALESCE((SELECT json_agg(json_build_object('id', d.producto_id, 'nombre', d.descripcion,
@@ -173,6 +191,7 @@ async function abrirPostgres(url) {
           SELECT r.id, r.comprobante_id, r.estrellas, r.comentario, r.fecha,
                  (SELECT co.mesa_id FROM comandas co WHERE co.comprobante_id = r.comprobante_id LIMIT 1) AS mesa_id
           FROM resenas r ORDER BY r.fecha DESC LIMIT 500`),
+        pool.query("SELECT id, estado, estado_desde FROM mesas WHERE estado <> 'libre'"),
       ]);
 
       return {
@@ -196,7 +215,7 @@ async function abrirPostgres(url) {
           return {
             id: r.id, tipo: r.tipo_comprobante === "01" ? "factura" : "boleta", serie: r.serie.trim(),
             numero: String(r.numero).padStart(8, "0"), fecha: iso(r.fecha_emision), mesa: r.mesa_id ? String(r.mesa_id) : null, origen: r.origen,
-            ...(r.codigo_web ? { web: { codigo: r.codigo_web.trim(), tipo: r.tipo_entrega } } : {}),
+            ...(r.codigo_web ? { web: { codigo: r.codigo_web.trim(), tipo: r.tipo_entrega, ...(r.cliente_web_id ? { clienteWebId: num(r.cliente_web_id) } : {}) } } : {}),
             cliente: r.numero_documento
               ? { tipoDoc: NOMBRE_DOC[r.tipo_documento], doc: r.numero_documento, nombre: r.cliente, ...(r.direccion ? { direccion: r.direccion } : {}) }
               : { tipoDoc: "-", doc: "-", nombre: SIN_NOMBRE },
@@ -207,6 +226,7 @@ async function abrirPostgres(url) {
             },
           };
         }),
+        mesas: Object.fromEntries(mes.rows.map((r) => [String(r.id), { estado: r.estado, desde: iso(r.estado_desde) }])),
         resenas: res.rows.map((r) => ({
           id: r.id, mesa: r.mesa_id ? String(r.mesa_id) : null, estrellas: num(r.estrellas), comentario: r.comentario, compId: r.comprobante_id, fecha: iso(r.fecha),
         })),
@@ -215,6 +235,12 @@ async function abrirPostgres(url) {
 
     // Guarda en la base de datos el efecto de una acción (ver src/logica.js)
     async guardar({ tipo, datos }, despues, resultado) {
+      // copia a la tabla mesas el estado que quedó en memoria
+      const guardarMesa = (q, m) => {
+        const x = (despues.mesas || {})[m];
+        return q("UPDATE mesas SET estado = $2, estado_desde = $3 WHERE id = $1 AND estado IS DISTINCT FROM $2",
+          [Number(m), x ? x.estado : "libre", x ? x.desde : new Date().toISOString()]);
+      };
       await transaccion(async (q) => {
         switch (tipo) {
           case "enviarACocina": {
@@ -224,6 +250,7 @@ async function abrirPostgres(url) {
             for (const i of c.items)
               await q("INSERT INTO comanda_items (comanda_id, producto_id, cantidad, precio_unitario) VALUES ($1, $2, $3, $4)",
                 [c.id, i.id, i.cant, i.precio]);
+            await guardarMesa(q, c.mesa);
             break;
           }
           case "cambiarEstado":
@@ -257,8 +284,13 @@ async function abrirPostgres(url) {
                      VALUES ($1, (SELECT id FROM metodos_pago WHERE nombre = $2), $3, $4, $5)`,
               [c.id, c.pago.metodo, c.total, c.pago.recibido, c.pago.operacion || null]);
             await q("DELETE FROM solicitudes WHERE mesa_id = $1", [mesa]);
+            await guardarMesa(q, c.mesa);
             break;
           }
+          case "estadoMesa":
+            await guardarMesa(q, String(datos.mesa));
+            if (datos.estado === "libre") await q("DELETE FROM solicitudes WHERE mesa_id = $1", [Number(datos.mesa)]);
+            break;
           case "pedidoWeb": {
             const { comprobante: c, comanda: co } = resultado;
             const w = co.web;
@@ -270,9 +302,9 @@ async function abrirPostgres(url) {
                      VALUES ($1, (SELECT id FROM metodos_pago WHERE nombre = $2), $3, $4, $5)`,
               [c.id, c.pago.metodo, c.total, c.pago.recibido, c.pago.operacion || null]);
             const pwId = "w" + co.id;
-            await q(`INSERT INTO pedidos_web (id, codigo, tipo_entrega, nombre_contacto, telefono, distrito_id, direccion, referencia, creado)
-                     VALUES ($1, $2, $3, $4, $5, (SELECT id FROM distritos_reparto WHERE nombre = $6), $7, $8, $9)`,
-              [pwId, w.codigo, w.tipo, w.nombre, w.telefono, w.distrito || null, w.direccion || null, w.referencia || null, co.creado]);
+            await q(`INSERT INTO pedidos_web (id, codigo, tipo_entrega, nombre_contacto, telefono, distrito_id, direccion, referencia, cliente_web_id, creado)
+                     VALUES ($1, $2, $3, $4, $5, (SELECT id FROM distritos_reparto WHERE nombre = $6), $7, $8, $9, $10)`,
+              [pwId, w.codigo, w.tipo, w.nombre, w.telefono, w.distrito || null, w.direccion || null, w.referencia || null, w.clienteWebId || null, co.creado]);
             await q(`INSERT INTO comandas (id, mesa_id, pedido_web_id, estado, origen, nota, creado, comprobante_id)
                      VALUES ($1, NULL, $2, 'nuevo', 'web', $3, $4, $5)`, [co.id, pwId, co.nota, co.creado, c.id]);
             for (const i of co.items)
@@ -300,12 +332,64 @@ async function abrirPostgres(url) {
             await q("DELETE FROM comandas");          // borra también comanda_items (CASCADE)
             await q("DELETE FROM pedidos_web");
             await q("DELETE FROM comprobantes");      // borra también pagos (CASCADE)
-            await q("DELETE FROM clientes");
+            // conserva los clientes que tienen cuenta web (sus datos de boleta/factura guardados)
+            await q("DELETE FROM clientes WHERE id NOT IN (SELECT cliente_id FROM clientes_web WHERE cliente_id IS NOT NULL)");
             await q("UPDATE series SET ultimo_numero = 0");
+            await q("UPDATE mesas SET estado = 'libre', estado_desde = now()");
             break;
           default:
             throw new Error("Acción sin guardar: " + tipo);
         }
+      });
+    },
+
+    /* ---------- usuarios del personal ---------- */
+    async cargarUsuarios() {
+      const { rows } = await pool.query("SELECT id, usuario, nombre, rol, clave_hash, activo FROM usuarios ORDER BY id");
+      return rows.map((r) => ({ id: num(r.id), usuario: r.usuario, nombre: r.nombre, rol: r.rol, claveHash: r.clave_hash, activo: r.activo }));
+    },
+    async guardarUsuario(u) {
+      if (u.id) {
+        await pool.query(
+          `UPDATE usuarios SET usuario = $2, nombre = $3, rol = $4, activo = $5, clave_hash = COALESCE($6, clave_hash) WHERE id = $1`,
+          [u.id, u.usuario, u.nombre, u.rol, u.activo, u.claveHash || null]);
+        return u.id;
+      }
+      const { rows } = await pool.query(
+        "INSERT INTO usuarios (usuario, nombre, rol, clave_hash, activo) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        [u.usuario, u.nombre, u.rol, u.claveHash, u.activo !== false]);
+      return num(rows[0].id);
+    },
+
+    /* ---------- cuentas de clientes web ---------- */
+    async cargarClientesWeb() {
+      const { rows } = await pool.query(`
+        SELECT cw.id, cw.telefono, cw.nombre, cw.pin_hash, cw.direccion, cw.referencia, cw.tipo_comprobante,
+               d.nombre AS distrito, cl.numero_documento, cl.nombre AS cl_nombre, cl.direccion AS cl_direccion
+        FROM clientes_web cw
+        LEFT JOIN distritos_reparto d ON d.id = cw.distrito_id
+        LEFT JOIN clientes cl ON cl.id = cw.cliente_id`);
+      return rows.map((r) => ({
+        id: num(r.id), telefono: r.telefono, nombre: r.nombre, pinHash: r.pin_hash,
+        distrito: r.distrito || "", direccion: r.direccion || "", referencia: r.referencia || "",
+        comp: r.tipo_comprobante ? { tipo: r.tipo_comprobante === "01" ? "factura" : "boleta", doc: r.numero_documento || "",
+          nombre: r.cl_nombre && r.cl_nombre !== SIN_NOMBRE ? r.cl_nombre : "", direccion: r.cl_direccion || "" } : null,
+      }));
+    },
+    async guardarClienteWeb(c) {
+      return transaccion(async (q) => {
+        const comp = c.comp || null;
+        const clienteId = comp ? await guardarCliente(q, armarCliente({ tipo: "boleta", doc: "", nombre: "", direccion: "", ...comp })) : null;
+        const { rows } = await q(
+          `INSERT INTO clientes_web (telefono, nombre, pin_hash, distrito_id, direccion, referencia, tipo_comprobante, cliente_id)
+           VALUES ($1, $2, $3, (SELECT id FROM distritos_reparto WHERE nombre = $4), $5, $6, $7, $8)
+           ON CONFLICT (telefono) DO UPDATE SET nombre = EXCLUDED.nombre, distrito_id = EXCLUDED.distrito_id,
+             direccion = EXCLUDED.direccion, referencia = EXCLUDED.referencia,
+             tipo_comprobante = EXCLUDED.tipo_comprobante, cliente_id = EXCLUDED.cliente_id
+           RETURNING id`,
+          [c.telefono, c.nombre, c.pinHash, c.distrito || null, c.direccion || null, c.referencia || null,
+            comp ? (comp.tipo === "factura" ? "01" : "03") : null, clienteId]);
+        return num(rows[0].id);
       });
     },
 
@@ -337,6 +421,10 @@ function abrirArchivo() {
   try { ultimo = { ...ESTADO_INICIAL, ...JSON.parse(fs.readFileSync(archivo, "utf8")) }; } catch (e) { ultimo = { ...ESTADO_INICIAL }; }
   if (!ultimo.productos.length) ultimo.productos = PRODUCTOS_INICIALES;
   const escribir = (s) => fs.writeFileSync(archivo, JSON.stringify(s, null, 1));
+  const archivoCuentas = path.join(DIR, "cuentas.json");
+  let cuentas;
+  try { cuentas = { usuarios: [], clientesWeb: [], ...JSON.parse(fs.readFileSync(archivoCuentas, "utf8")) }; } catch (e) { cuentas = { usuarios: [], clientesWeb: [] }; }
+  const escribirCuentas = () => fs.writeFileSync(archivoCuentas, JSON.stringify(cuentas, null, 1));
   const ruta = (id) => path.join(carpetaFotos, id.replace(/[^\w-]/g, "_"));
   return {
     tipo: "archivo server/datos.json (sin base de datos)",
@@ -354,5 +442,29 @@ function abrirArchivo() {
     async fotoBorrar(id) { fs.rmSync(ruta(id), { force: true }); fs.rmSync(ruta(id) + ".tipo", { force: true }); },
     // el estado completo (con las URLs de fotos) se guarda tras cada cambio
     async guardarTodo(s) { ultimo = s; escribir(s); },
+
+    // usuarios y cuentas de clientes (archivo aparte: no se envía a las pantallas)
+    async cargarUsuarios() {
+      if (!cuentas.usuarios.length) {
+        cuentas.usuarios = USUARIOS_INICIALES.map((x, i) => ({ id: i + 1, ...x, claveHash: cifrarClave(claveInicial()), activo: true }));
+        escribirCuentas();
+        console.log("  Usuarios creados: admin, caja, cocina, mozo, delivery (clave inicial = CLAVE_PERSONAL o 1234).");
+      }
+      return cuentas.usuarios;
+    },
+    async guardarUsuario(u) {
+      if (u.id) cuentas.usuarios = cuentas.usuarios.map((x) => (x.id === u.id ? { ...x, ...u, claveHash: u.claveHash || x.claveHash } : x));
+      else { u = { ...u, id: Math.max(0, ...cuentas.usuarios.map((x) => x.id)) + 1 }; cuentas.usuarios.push(u); }
+      escribirCuentas();
+      return u.id;
+    },
+    async cargarClientesWeb() { return cuentas.clientesWeb; },
+    async guardarClienteWeb(c) {
+      const ex = cuentas.clientesWeb.find((x) => x.telefono === c.telefono);
+      if (ex) Object.assign(ex, c, { id: ex.id, pinHash: ex.pinHash });
+      else cuentas.clientesWeb.push({ ...c, id: Math.max(0, ...cuentas.clientesWeb.map((x) => x.id)) + 1 });
+      escribirCuentas();
+      return (ex || cuentas.clientesWeb[cuentas.clientesWeb.length - 1]).id;
+    },
   };
 }

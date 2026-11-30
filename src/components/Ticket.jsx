@@ -1,12 +1,14 @@
 import React, { useState } from "react";
 import { EMISOR, IGV } from "../data.js";
 import { fechaHora } from "../utils.js";
+import Logo from "./Logo.jsx";
 
 /* Representación impresa del comprobante (formato ticket 80 mm) */
 export function TicketPapel({ comp }) {
   const titulo = comp.tipo === "factura" ? "FACTURA ELECTRÓNICA" : "BOLETA DE VENTA ELECTRÓNICA";
   return (
     <div className="ticket">
+      <div className="ticket-logo"><Logo tam={56} mono /></div>
       <p className="c"><b>{EMISOR.razonSocial}</b></p>
       <p className="c">RUC: {EMISOR.ruc}</p>
       <p className="c">{EMISOR.direccion}</p>

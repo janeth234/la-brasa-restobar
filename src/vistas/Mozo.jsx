@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { MESAS } from "../data.js";
-import { soles, calcularTotales, minutosDesde, categoriasDe } from "../utils.js";
+import { soles, calcularTotales, consolidar, minutosDesde, categoriasDe } from "../utils.js";
+import { ESTADOS_MESA, estadoMesa } from "../logica.js";
 
 /* Vista del mozo: alertas (pedidos listos, pedidos por QR, llamados) y toma de pedidos en mesa */
 export default function VistaMozo({ pos, alertas }) {
@@ -13,8 +14,25 @@ export default function VistaMozo({ pos, alertas }) {
   const [nota, setNota] = useState("");
   const [aviso, setAviso] = useState("");
 
-  const ocupadas = new Set(pos.comandas.filter((c) => c.mesa).map((c) => c.mesa));
   const llamando = new Set(alertas.alertas.map((a) => a.mesa));
+  const [errorMesa, setErrorMesa] = useState("");
+
+  // Estado de la mesa elegida: lo que falta cobrar y lo que sigue en cocina
+  const est = estadoMesa(pos, mesa);
+  const desde = pos.mesas && pos.mesas[mesa] && pos.mesas[mesa].desde;
+  const porCobrar = calcularTotales(consolidar(pos.porPagarDe(mesa))).total;
+  const enCocina = pos.comandas.filter((c) => c.mesa === mesa && c.comprobanteId).length;
+  useEffect(() => setErrorMesa(""), [est, mesa]);   // el aviso de error se borra si la mesa cambia
+  const cambiarMesa = async (nuevo) => {
+    setErrorMesa("");
+    try {
+      await pos.estadoMesa(mesa, nuevo);
+      setAviso(nuevo === "libre" ? `Mesa ${mesa} liberada: lista para nuevos clientes` : `Mesa ${mesa}: ${ESTADOS_MESA[nuevo].toLowerCase()}`);
+      setTimeout(() => setAviso(""), 2500);
+    } catch (e) {
+      setErrorMesa(e.message);
+    }
+  };
 
   const agregar = (p) =>
     setCarrito((c) => {
@@ -60,16 +78,44 @@ export default function VistaMozo({ pos, alertas }) {
       </section>
       <div className="grid-mozo">
         <section className="panel">
-          <h2>Mesa</h2>
+          <h2>Mesas</h2>
           <div className="mesas">
-            {MESAS.map((m) => (
-              <button key={m} onClick={() => setMesa(m)}
-                className={"mesa" + (m === mesa ? " sel" : "") + (ocupadas.has(m) ? " ocupada" : "") + (llamando.has(m) ? " llama" : "")}>
-                {m}
-              </button>
-            ))}
+            {MESAS.map((m) => {
+              const e = estadoMesa(pos, m);
+              return (
+                <button key={m} onClick={() => { setMesa(m); setErrorMesa(""); }}
+                  className={"mesa est-" + e + (m === mesa ? " sel" : "") + (llamando.has(m) ? " llama" : "")}
+                  aria-label={`Mesa ${m}: ${ESTADOS_MESA[e]}`}>
+                  {m}<small>{ESTADOS_MESA[e]}</small>
+                </button>
+              );
+            })}
           </div>
-          <p className="leyenda"><span className="pto" /> cuenta abierta <span className="pto amarillo" /> tiene alerta</p>
+          <p className="leyenda">
+            <span className="pto libre" /> libre <span className="pto ocupada" /> ocupada
+            <span className="pto cancelada" /> cuenta cancelada <span className="pto reservada" /> reservada
+            <span className="pto amarillo" /> tiene alerta
+          </p>
+
+          <div className={"estado-mesa est-" + est}>
+            <div className="em-cab">
+              <b>Mesa {mesa} · {ESTADOS_MESA[est]}</b>
+              {desde && <small>desde hace {minutosDesde(desde)} min</small>}
+            </div>
+            {(porCobrar > 0 || enCocina > 0) && (
+              <p className="em-info">
+                {porCobrar > 0 && <span>Por cobrar: <b>{soles(porCobrar)}</b></span>}
+                {enCocina > 0 && <span>{enCocina} pedido{enCocina > 1 ? "s" : ""} en cocina o por servir</span>}
+              </p>
+            )}
+            {est === "cancelada" && <p className="em-info">Ya pagaron toda la cuenta. Cuando se retiren, libera la mesa.</p>}
+            <div className="em-botones">
+              {est !== "libre" && <button className="btn primario corto" onClick={() => cambiarMesa("libre")}>Liberar mesa</button>}
+              {est !== "ocupada" && <button className="btn corto" onClick={() => cambiarMesa("ocupada")}>Ocupar</button>}
+              {est !== "reservada" && <button className="btn corto" onClick={() => cambiarMesa("reservada")}>Reservar</button>}
+            </div>
+            {errorMesa && <p className="err">{errorMesa}</p>}
+          </div>
 
           <h2>Carta</h2>
           <div className="chips">

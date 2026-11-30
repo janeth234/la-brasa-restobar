@@ -12,12 +12,16 @@ services:
       - key: DATABASE_URL
         sync: false          # Render te la pedirá: Supabase → Connect → Session pooler
       - key: CLAVE_PERSONAL
-        sync: false          # clave para caja, cocina, mozos y carta
+        sync: false          # clave inicial de los usuarios admin, caja, cocina, mozo y delivery
+      - key: SESION_SECRETO
+        generateValue: true  # Render crea una clave al azar para firmar los JWT
       - key: OLLAMA_URL      # bot con IA (opcional): Ollama Cloud
         value: https://ollama.com
       - key: OLLAMA_API_KEY
         sync: false
       - key: OLLAMA_MODELO
         value: gpt-oss:120b
+      - key: CONSULTA_TOKEN  # consulta de DNI y RUC (RENIEC/SUNAT): token gratis de decolecta.com
+        sync: false
       - key: NODE_VERSION
         value: "20"

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { EMISOR, NEGOCIO, IGV, METODOS_ONLINE, DISTRITOS_REPARTO, PEDIDO_MINIMO_DELIVERY } from "../data.js";
 import { soles, calcularTotales, validarCliente, categoriasDe } from "../utils.js";
 import Plato from "../components/Plato.jsx";
+import Logo from "../components/Logo.jsx";
 import FormComprobante, { DATOS_VACIOS } from "../components/FormComprobante.jsx";
 import ModalTicket from "../components/Ticket.jsx";
 import Bot from "../components/Bot.jsx";
@@ -33,6 +34,47 @@ export function PaginaPedido({ pos, ir }) {
   const [hecho, setHecho] = useState(null);                  // {codigo, comprobante}
   const [verTicket, setVerTicket] = useState(false);
   const misPedidos = leer("pos_web_pedidos", []);
+  // Cuenta del cliente: datos guardados para volver a pedir (entra con celular + PIN)
+  const [cuenta, setCuenta] = useState(null);              // {token, cliente, historial}
+  const [guardarDatos, setGuardarDatos] = useState(false);
+  const [pin, setPin] = useState("");
+  const [pin2, setPin2] = useState("");
+  const [verIngreso, setVerIngreso] = useState(false);
+
+  const usarCuenta = (c) => {
+    setCuenta(c);
+    guardar("pos_web_cuenta", c ? c.token : null);
+    if (c && c.cliente) {
+      const k = c.cliente;
+      setEntrega((e) => ({ ...e, nombre: k.nombre || e.nombre, telefono: k.telefono || e.telefono,
+        distrito: k.distrito || e.distrito, direccion: k.direccion || e.direccion, referencia: k.referencia || e.referencia }));
+      if (k.comp) setDatosComp({ ...DATOS_VACIOS, ...k.comp });
+    }
+  };
+  useEffect(() => {
+    if (pos.modo === "cargando") return;
+    const tk = leer("pos_web_cuenta", null);
+    if (tk) pos.cuentaCliente(tk).then((c) => (c ? usarCuenta(c) : guardar("pos_web_cuenta", null))).catch(() => {});
+  }, [pos.modo]);
+  const cerrarCuenta = () => { setCuenta(null); guardar("pos_web_cuenta", null); setEntrega(ENTREGA_VACIA); setDatosComp(DATOS_VACIOS); };
+
+  // "Pedir de nuevo": vuelve a cargar un pedido anterior (solo lo que hoy está disponible)
+  const pedirDeNuevo = (h) => {
+    const faltan = [];
+    let n = 0;
+    const nuevo = [...carrito];
+    h.items.forEach((i) => {
+      const p = productos.find((x) => x.id === i.id);
+      if (!p) { faltan.push(i.nombre); return; }
+      const ex = nuevo.find((x) => x.id === p.id);
+      if (ex) ex.cant += i.cant; else nuevo.push({ id: p.id, nombre: p.nombre, precio: p.precio, cant: i.cant });
+      n += i.cant;
+    });
+    setCarrito(nuevo.map((x) => ({ ...x })));
+    if (h.tipo) setE("tipo", h.tipo);
+    avisar(faltan.length ? `Hoy no tenemos: ${faltan.join(", ")}` : `${n} producto(s) agregados`);
+    if (n) setPaso("datos");
+  };
 
   const tot = calcularTotales(carrito);
   const cant = carrito.reduce((a, i) => a + i.cant, 0);
@@ -58,6 +100,10 @@ export function PaginaPedido({ pos, ir }) {
     if (faltaMinimo) return setError(`El pedido mínimo para delivery es ${soles(PEDIDO_MINIMO_DELIVERY)}.`);
     const err = validarCliente(datosComp, tot.total);
     if (err) return setError(err);
+    if (!cuenta && guardarDatos) {
+      if (!/^\d{4}$/.test(pin)) return setError("El PIN debe tener 4 números.");
+      if (pin !== pin2) return setError("Los dos PIN no coinciden.");
+    }
     setPagando(true);
     guardar("pos_web_entrega", { ...entrega, tipo: entrega.tipo });
     // Aquí iría la pasarela de pago real (Niubiz, Culqi, Izipay, Mercado Pago…). En la demo se simula.
@@ -66,7 +112,9 @@ export function PaginaPedido({ pos, ir }) {
         const r = await pos.pedidoWeb({
           items: carrito.map((i) => ({ id: i.id, cant: i.cant })), nota: nota.trim(), entrega, datosCliente: datosComp,
           pago: { metodo, operacion: String(Math.floor(10000000 + Math.random() * 89999999)) },
+          cuenta: cuenta ? { token: cuenta.token } : guardarDatos ? { guardar: true, pin } : undefined,
         });
+        if (r.cuenta) usarCuenta(r.cuenta);
         guardar("pos_web_pedidos", [{ codigo: r.codigo, fecha: new Date().toISOString(), total: r.comprobante.total }, ...misPedidos].slice(0, 10));
         setHecho(r); setCarrito([]); setNota(""); setPaso("listo");
       } catch (e) {
@@ -85,6 +133,9 @@ export function PaginaPedido({ pos, ir }) {
           <div className="check" aria-hidden="true">✓</div>
           <h2 className="titulo-pago">¡Pedido pagado!</h2>
           <p className="vacio">Ya está en cocina. Guarda tu código para seguirlo:</p>
+          {hecho.cuenta && hecho.cuenta.nueva && (
+            <p className="ok">Tus datos quedaron guardados. La próxima vez entra con tu celular y tu PIN para pedir más rápido.</p>
+          )}
           <p className="codigo-pedido">{hecho.codigo}</p>
           <button className="btn primario" onClick={() => ir("seguir-" + hecho.codigo)}>Seguir mi pedido</button>
           <button className="btn ancho" onClick={() => setVerTicket(true)}>
@@ -125,6 +176,7 @@ export function PaginaPedido({ pos, ir }) {
             <dt className="grande">Total</dt><dd className="grande">{soles(tot.total)}</dd>
           </dl>
 
+          {cuenta && <p className="cuenta-usada">Usando tus datos guardados, {cuenta.cliente.nombre}. Si cambias algo, se actualiza para la próxima vez.</p>}
           <h2>¿Cómo lo recibes?</h2>
           <div className="segmento">
             <button className={esDelivery ? "on" : ""} onClick={() => setE("tipo", "delivery")}>Delivery</button>
@@ -163,6 +215,28 @@ export function PaginaPedido({ pos, ir }) {
           <h2>¿Boleta o factura?</h2>
           <FormComprobante datos={datosComp} onChange={(d) => { setDatosComp(d); setError(""); }} total={tot.total} />
 
+          {!cuenta && (
+            <div className="guardar-datos">
+              <label className="check-linea">
+                <input type="checkbox" checked={guardarDatos} onChange={(e) => setGuardarDatos(e.target.checked)} />
+                Guardar mis datos para volver a pedir
+              </label>
+              {guardarDatos && (
+                <>
+                  <p className="vacio peq-izq">Crea un PIN de 4 números. La próxima vez entras con tu celular y este PIN, desde cualquier equipo.</p>
+                  <div className="dos-col">
+                    <label className="campo"><span>PIN *</span>
+                      <input type="password" inputMode="numeric" maxLength={4} value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))} autoComplete="new-password" />
+                    </label>
+                    <label className="campo"><span>Repite el PIN *</span>
+                      <input type="password" inputMode="numeric" maxLength={4} value={pin2} onChange={(e) => setPin2(e.target.value.replace(/\D/g, ""))} autoComplete="new-password" />
+                    </label>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           <h2>Pago</h2>
           <div className="chips">
             {METODOS_ONLINE.map((m) => <button key={m} className={m === metodo ? "chip on" : "chip"} onClick={() => setMetodo(m)}>{m}</button>)}
@@ -187,6 +261,26 @@ export function PaginaPedido({ pos, ir }) {
         <p>Delivery a {DISTRITOS_REPARTO.join(", ")} o recojo en el local. Pagas en línea y tu pedido entra directo a cocina.</p>
         <p className="web-horario">{NEGOCIO.horario}</p>
       </section>
+      <div className="cuenta-web">
+        {cuenta ? (
+          <>
+            <div className="cw-cab">
+              <span>Hola, <b>{cuenta.cliente.nombre}</b></span>
+              <button className="link" onClick={cerrarCuenta}>Cerrar sesión</button>
+            </div>
+            {cuenta.historial.length > 0 && <p className="cw-titulo">Tus pedidos anteriores</p>}
+            {cuenta.historial.slice(0, 3).map((h) => (
+              <div key={h.codigo} className="cw-pedido">
+                <span><b>{h.items.map((i) => `${i.cant}× ${i.nombre}`).join(", ")}</b>
+                  <small>{new Date(h.fecha).toLocaleDateString("es-PE")} · {h.tipo === "delivery" ? "Delivery" : "Recojo"} · {soles(h.total)}</small></span>
+                <button className="btn chico" onClick={() => pedirDeNuevo(h)}>Pedir de nuevo</button>
+              </div>
+            ))}
+          </>
+        ) : (
+          <button className="link cw-entrar" onClick={() => setVerIngreso(true)}>¿Ya guardaste tus datos? Ingresa con tu celular y PIN</button>
+        )}
+      </div>
       {misPedidos.length > 0 && (
         <div className="mis-web">
           <span>Tus pedidos:</span>
@@ -238,7 +332,38 @@ export function PaginaPedido({ pos, ir }) {
           onAgregar={(p, n) => agregar(p, n)} onIr={() => setPaso("datos")} onMozo={() => {}}
           onVerCarrito={() => setPaso("datos")} onCerrar={() => setBot(false)} />
       )}
+      {verIngreso && <IngresoCliente pos={pos} onCerrar={() => setVerIngreso(false)} onListo={(c) => { usarCuenta(c); setVerIngreso(false); avisar(`Hola, ${c.cliente.nombre}`); }} />}
       {toast && <div className="toast" role="status">{toast}</div>}
+    </div>
+  );
+}
+
+/* Ingreso del cliente con celular + PIN */
+function IngresoCliente({ pos, onCerrar, onListo }) {
+  const [tel, setTel] = useState("");
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState("");
+  const [enviando, setEnviando] = useState(false);
+  const enviar = async (e) => {
+    e.preventDefault(); setError(""); setEnviando(true);
+    try { onListo(await pos.ingresarCliente(tel, pin)); } catch (err) { setError(err.message); }
+    setEnviando(false);
+  };
+  return (
+    <div className="hoja-fondo" onClick={onCerrar}>
+      <form className="hoja" onClick={(e) => e.stopPropagation()} onSubmit={enviar} aria-label="Ingresar">
+        <h2>Ingresa con tus datos guardados</h2>
+        <label className="campo"><span>Celular</span>
+          <input inputMode="tel" maxLength={9} value={tel} onChange={(e) => setTel(e.target.value.replace(/\D/g, ""))} placeholder="9XXXXXXXX" autoComplete="tel-national" />
+        </label>
+        <label className="campo"><span>PIN de 4 números</span>
+          <input type="password" inputMode="numeric" maxLength={4} value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))} autoComplete="current-password" />
+        </label>
+        {error && <p className="err">{error}</p>}
+        <button className="btn primario" type="submit" disabled={enviando || tel.length !== 9 || pin.length !== 4}>{enviando ? "Ingresando…" : "Ingresar"}</button>
+        <button className="btn ancho" type="button" onClick={onCerrar}>Cancelar</button>
+        <p className="vacio peq">¿Primera vez? Haz tu pedido y marca “Guardar mis datos para volver a pedir”.</p>
+      </form>
     </div>
   );
 }
@@ -246,9 +371,12 @@ export function PaginaPedido({ pos, ir }) {
 function Cabecera() {
   return (
     <header className="cli-top">
-      <div>
-        <strong>{EMISOR.nombreComercial}</strong>
-        <span className="cli-mesa">Pedidos por internet</span>
+      <div className="cli-marca">
+        <Logo tam={40} />
+        <div>
+          <strong>{EMISOR.nombreComercial}</strong>
+          <span className="cli-mesa">Pedidos por internet</span>
+        </div>
       </div>
       <a className="btn chico web-tel" href={`https://wa.me/51${NEGOCIO.whatsapp.replace(/\D/g, "")}`} target="_blank" rel="noreferrer">
         WhatsApp

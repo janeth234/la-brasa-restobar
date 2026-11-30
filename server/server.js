@@ -6,34 +6,43 @@
        GET    /api/estado?mesa=7        -> cliente: carta + su mesa          (sin clave)
        GET    /api/estado?web=1         -> página de pedidos por internet: solo la carta
        GET    /api/pedido/:codigo       -> seguimiento de un pedido por internet
-       GET    /api/estado?clave=…       -> personal: todo                    (con clave)
-       GET    /api/stream?mesa=7|clave= -> cambios en tiempo real (Server-Sent Events)
+       POST   /api/login {usuario,clave}-> sesión del personal (token); cada área ve solo lo suyo
+       GET    /api/yo                   -> datos del usuario de la sesión
+       GET    /api/estado?token=…       -> personal: datos según su área
+       GET    /api/stream?mesa=7|web=1|token= -> cambios en tiempo real (Server-Sent Events)
+       GET/POST /api/usuarios           -> administrar usuarios (solo Administración)
+       POST   /api/cliente/ingresar {telefono,pin} -> cliente web con datos guardados
+       GET    /api/cliente/yo           -> datos guardados + pedidos anteriores
        POST   /api/accion  {tipo,datos} -> enviarACocina, emitir, guardarProducto…
        GET    /api/fotos/:id            -> foto del producto
        POST   /api/fotos/:id {dataUrl}  -> subir foto (personal)
        DELETE /api/fotos/:id            -> quitar foto (personal)
        POST   /api/bot {mesa, mensaje, historial} -> respuesta del bot con IA (Ollama)
-   Variables de entorno: PORT, DATABASE_URL, CLAVE_PERSONAL, PUBLIC_URL,
+   Variables de entorno: PORT, DATABASE_URL, CLAVE_PERSONAL (clave inicial de los usuarios), SESION_SECRETO, PUBLIC_URL,
                          OLLAMA_URL, OLLAMA_MODELO, OLLAMA_API_KEY (ver server/ollama.js) */
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import { aplicar, vistaPublica, vistaPedidoWeb, ACCIONES_PUBLICAS } from "../src/logica.js";
-import { MESAS, METODOS_ONLINE } from "../src/data.js";
+import { aplicar, vistaPublica, vistaPedidoWeb, vistaPersonal, puede, historialClienteWeb, ACCIONES_PUBLICAS } from "../src/logica.js";
+import { MESAS, METODOS_ONLINE, ROLES } from "../src/data.js";
+import { consultaActiva, puedeConsultar, consultarDocumento } from "./consulta.js";
+import { cifrarClave, verificarClave, crearToken, leerToken, bloqueado, registrarFallo, limpiarFallos } from "./seguridad.js";
 import { abrirBaseDeDatos } from "./db.js";
 import { ollama, revisarOllama, preguntarOllama } from "./ollama.js";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(DIR, "..", "dist");
 const PORT = Number(process.env.PORT) || 3000;
-const CLAVE = process.env.CLAVE_PERSONAL || "1234";
-
 const db = await abrirBaseDeDatos();
 let estado = await db.cargar();
-const conectados = new Set();   // {res, rol: "personal" | "mesa" | "web", mesa}
+let usuarios = await db.cargarUsuarios();          // personal (no se envía a las pantallas)
+let clientesWeb = await db.cargarClientesWeb();    // cuentas de clientes web
+const conectados = new Set();   // {res, rol: "personal" | "mesa" | "web", mesa, usuario}
 await revisarOllama();
+// Si la IA no respondió al arrancar, se vuelve a intentar cada 5 minutos
+setInterval(() => { if (!ollama.activo) revisarOllama(); }, 5 * 60000).unref();
 setInterval(revisarOllama, 60000);   // si enciendes Ollama después, se conecta solo
 
 // Límite de mensajes al bot por celular (evita abusos): 15 por minuto
@@ -47,11 +56,26 @@ function puedeUsarBot(ip) {
 }
 
 /* ---------- utilidades ---------- */
-// Qué datos ve cada conexión: el personal todo; una mesa, solo lo suyo; la página web, solo la carta
-const vistaPara = (rol, mesa) => (rol === "personal" ? estado : vistaPublica(estado, rol === "mesa" ? mesa : null));
+// Qué datos ve cada conexión: el personal según su área; una mesa, solo lo suyo; la página web, solo la carta
+const vistaPara = (c) => (c.rol === "personal" ? vistaPersonal(estado, c.usuario.rol) : vistaPublica(estado, c.rol === "mesa" ? c.mesa : null));
 function difundir() {
-  for (const c of conectados) c.res.write(`data: ${JSON.stringify(vistaPara(c.rol, c.mesa))}\n\n`);
+  for (const c of conectados) {
+    if (c.rol === "personal" && !usuarioActivo(c.usuario.id)) { c.res.end(); conectados.delete(c); continue; }
+    c.res.write(`data: ${JSON.stringify(vistaPara(c))}\n\n`);
+  }
 }
+const usuarioActivo = (id) => usuarios.find((u) => u.id === id && u.activo) || null;
+const usuarioPublico = (u) => ({ id: u.id, usuario: u.usuario, nombre: u.nombre, rol: u.rol, activo: u.activo });
+// Sesión del personal: token en "Authorization: Bearer …" o en ?token= (para el tiempo real)
+function sesion(req, url) {
+  const h = String(req.headers.authorization || "");
+  const t = leerToken(h.startsWith("Bearer ") ? h.slice(7) : url.searchParams.get("token"));
+  if (!t || t.t !== "u") return null;
+  return usuarioActivo(t.id);      // si el usuario fue desactivado, su sesión deja de valer
+}
+const clientePublico = (c) => ({ nombre: c.nombre, telefono: c.telefono, distrito: c.distrito, direccion: c.direccion, referencia: c.referencia, comp: c.comp });
+const sesionCliente = (token) => { const t = leerToken(token); return t && t.t === "c" ? clientesWeb.find((c) => c.id === t.id) || null : null; };
+const respuestaCliente = (c) => ({ token: crearToken({ t: "c", id: c.id }, 180), cliente: clientePublico(c), historial: historialClienteWeb(estado, c.id) });
 function ipLocal() {
   for (const lista of Object.values(os.networkInterfaces()))
     for (const i of lista || []) if (i.family === "IPv4" && !i.internal) return i.address;
@@ -71,7 +95,6 @@ function leerCuerpo(req, limite) {
     req.on("end", () => { try { resolve(JSON.parse(body || "{}")); } catch (e) { reject(new Error("Datos inválidos.")); } });
   });
 }
-const esPersonal = (req, url) => (req.headers["x-clave"] || url.searchParams.get("clave") || "") === CLAVE;
 const mesaValida = (m) => (MESAS.includes(String(m || "")) ? String(m) : null);
 
 // Cola: las acciones se aplican y guardan de una en una (así la numeración B001/F001 nunca se repite)
@@ -84,6 +107,51 @@ async function ejecutar(accion) {
   estado = r.estado;                           // …y solo si se guardó, se actualiza la memoria
   difundir();
   return r.resultado;
+}
+
+/* Pedido por internet desde la página pública.
+   Opcional: datos.cuenta = { token }  (cliente que ya guardó sus datos)
+                        o { guardar: true, pin }  (crear cuenta con celular + PIN) */
+async function pedidoWebPublico(res, accion) {
+  const d = { ...(accion.datos || {}) };
+  const cuenta = d.cuenta || {};
+  delete d.cuenta; delete d.clienteWebId;           // el vínculo con la cuenta lo pone solo el servidor
+  let cli = sesionCliente(cuenta.token);
+  let nuevaCuenta = false;
+  if (!cli && cuenta.guardar) {
+    const tel = String((d.entrega || {}).telefono || "");
+    if (!/^\d{4}$/.test(String(cuenta.pin || ""))) return json(res, 400, { error: "El PIN debe tener 4 números." });
+    if (clientesWeb.some((x) => x.telefono === tel))
+      return json(res, 409, { error: "Ese celular ya tiene datos guardados. Ingresa con tu celular y PIN para usarlos." });
+    nuevaCuenta = true;
+  }
+  aplicar(estado, { tipo: "pedidoWeb", datos: d });   // valida el pedido antes de crear la cuenta (no cambia nada)
+  const datosGuardar = (pinHash) => {
+    const e = d.entrega || {}, dc = d.datosCliente || {};
+    return {
+      telefono: nuevaCuenta ? e.telefono : cli.telefono, nombre: String(e.nombre || "").trim().slice(0, 80), pinHash,
+      distrito: e.tipo === "delivery" ? e.distrito : (cli && cli.distrito) || "",
+      direccion: e.tipo === "delivery" ? String(e.direccion || "").trim() : (cli && cli.direccion) || "",
+      referencia: e.tipo === "delivery" ? String(e.referencia || "").trim() : (cli && cli.referencia) || "",
+      comp: { tipo: dc.tipo === "factura" ? "factura" : "boleta", doc: dc.doc || "", nombre: dc.nombre || "", direccion: dc.direccion || "" },
+    };
+  };
+  if (nuevaCuenta) {
+    const id = await enCola(() => db.guardarClienteWeb(datosGuardar(cifrarClave(cuenta.pin))));
+    clientesWeb = await db.cargarClientesWeb();
+    cli = clientesWeb.find((x) => x.id === id);
+  }
+  if (cli) d.clienteWebId = cli.id;
+  const resultado = await enCola(() => ejecutar({ tipo: "pedidoWeb", datos: d }));
+  if (cli && !nuevaCuenta) {   // actualiza sus datos guardados con los de este pedido
+    await enCola(() => db.guardarClienteWeb(datosGuardar(cli.pinHash)));
+    clientesWeb = await db.cargarClientesWeb();
+    cli = clientesWeb.find((x) => x.id === cli.id);
+  }
+  return json(res, 200, {
+    resultado: { codigo: resultado.codigo, comprobante: resultado.comprobante },
+    cuenta: cli ? { ...respuestaCliente(cli), nueva: nuevaCuenta } : null,
+  });
 }
 
 /* ---------- rutas ---------- */
@@ -100,8 +168,24 @@ const server = http.createServer(async (req, res) => {
     if (ruta === "/api/info")
       return json(res, 200, {
         ok: true, url: process.env.PUBLIC_URL || `http://${ipLocal()}:${PORT}/`, baseDeDatos: db.tipo,
-        bot: ollama.activo ? "ollama" : "reglas", modelo: ollama.activo ? ollama.modelo : null,
+        bot: ollama.activo ? "ollama" : "reglas", modelo: ollama.modelo, ia: ollama.motivo,
+        consultaDniRuc: consultaActiva() ? "activa" : "sin CONSULTA_TOKEN (se escribe a mano)",
       });
+
+    // Datos de un DNI o RUC (RENIEC / SUNAT) para llenar la boleta o factura
+    if (ruta === "/api/documento" && req.method === "GET") {
+      if (!consultaActiva()) return json(res, 200, { disponible: false });
+      const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+      if (!puedeConsultar(ip)) return json(res, 429, { error: "Demasiadas consultas, espera unos minutos." });
+      try {
+        const datos = await consultarDocumento(url.searchParams.get("tipo"), url.searchParams.get("numero"));
+        return json(res, 200, { disponible: true, encontrado: !!datos, ...(datos || {}) });
+      } catch (e) {
+        if (e.codigo === 400) return json(res, 400, { error: e.message });
+        console.error("Consulta de documento:", e.message);
+        return json(res, 200, { disponible: true, encontrado: false, fallo: true });
+      }
+    }
 
     if (ruta === "/api/bot" && req.method === "POST") {
       if (!ollama.activo) return json(res, 503, { error: "IA no disponible: " + ollama.motivo });
@@ -118,12 +202,76 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    /* ---------- personal: ingreso por área ---------- */
+    if (ruta === "/api/login" && req.method === "POST") {
+      const { usuario, clave } = await leerCuerpo(req, 5000);
+      const nombre = String(usuario || "").trim().toLowerCase();
+      if (bloqueado("u:" + nombre)) return json(res, 429, { error: "Demasiados intentos. Espera 15 minutos." });
+      const u = usuarios.find((x) => x.usuario === nombre && x.activo);
+      if (!u || !verificarClave(clave, u.claveHash)) {
+        registrarFallo("u:" + nombre);
+        return json(res, 401, { error: "Usuario o clave incorrectos." });
+      }
+      limpiarFallos("u:" + nombre);
+      return json(res, 200, { token: crearToken({ t: "u", id: u.id, rol: u.rol }, 30), usuario: usuarioPublico(u) });
+    }
+    if (ruta === "/api/yo") {
+      const u = sesion(req, url);
+      return u ? json(res, 200, { usuario: usuarioPublico(u) }) : json(res, 401, { error: "Sesión vencida." });
+    }
+    if (ruta === "/api/usuarios") {
+      const u = sesion(req, url);
+      if (!u || u.rol !== "admin") return json(res, 403, { error: "Solo Administración." });
+      if (req.method === "POST") {
+        const d = await leerCuerpo(req, 5000);
+        const datos = {
+          id: d.id ? Number(d.id) : undefined,
+          usuario: String(d.usuario || "").trim().toLowerCase(), nombre: String(d.nombre || "").trim(),
+          rol: String(d.rol || ""), activo: d.activo !== false,
+        };
+        if (!/^[a-z0-9._-]{3,30}$/.test(datos.usuario)) return json(res, 400, { error: "Usuario: de 3 a 30 letras minúsculas o números, sin espacios." });
+        if (datos.nombre.length < 2) return json(res, 400, { error: "Escribe el nombre." });
+        if (!ROLES[datos.rol]) return json(res, 400, { error: "Elige un área." });
+        if (usuarios.some((x) => x.usuario === datos.usuario && x.id !== datos.id)) return json(res, 400, { error: "Ese usuario ya existe." });
+        if (d.clave) {
+          if (String(d.clave).length < 4) return json(res, 400, { error: "La clave debe tener al menos 4 caracteres." });
+          datos.claveHash = cifrarClave(d.clave);
+        } else if (!datos.id) return json(res, 400, { error: "Escribe una clave para el usuario nuevo." });
+        const quedanAdmins = usuarios.filter((x) => x.rol === "admin" && x.activo && x.id !== datos.id).length + (datos.rol === "admin" && datos.activo ? 1 : 0);
+        if (!quedanAdmins) return json(res, 400, { error: "Debe quedar al menos un usuario de Administración activo." });
+        await enCola(() => db.guardarUsuario(datos));
+        usuarios = await db.cargarUsuarios();
+        difundir();   // cierra el tiempo real de usuarios desactivados
+      }
+      return json(res, 200, { usuarios: usuarios.map(usuarioPublico) });
+    }
+
+    /* ---------- cliente web: datos guardados para volver a pedir ---------- */
+    if (ruta === "/api/cliente/ingresar" && req.method === "POST") {
+      const { telefono, pin } = await leerCuerpo(req, 2000);
+      const tel = String(telefono || "").replace(/\D/g, "");
+      if (bloqueado("c:" + tel)) return json(res, 429, { error: "Demasiados intentos. Espera 15 minutos." });
+      const c = clientesWeb.find((x) => x.telefono === tel);
+      if (!c || !verificarClave(pin, c.pinHash)) {
+        registrarFallo("c:" + tel);
+        return json(res, 401, { error: "Celular o PIN incorrectos." });
+      }
+      limpiarFallos("c:" + tel);
+      return json(res, 200, respuestaCliente(c));
+    }
+    if (ruta === "/api/cliente/yo") {
+      const h = String(req.headers.authorization || "");
+      const c = sesionCliente(h.startsWith("Bearer ") ? h.slice(7) : "");
+      return c ? json(res, 200, respuestaCliente(c)) : json(res, 401, { error: "Vuelve a ingresar." });
+    }
+
     if (ruta === "/api/estado" && req.method === "GET") {
       const mesa = mesaValida(url.searchParams.get("mesa"));
       if (mesa) return json(res, 200, vistaPublica(estado, mesa));
       if (url.searchParams.get("web")) return json(res, 200, vistaPublica(estado, null));
-      if (!esPersonal(req, url)) return json(res, 401, { error: "Clave del personal requerida." });
-      return json(res, 200, estado);
+      const u = sesion(req, url);
+      if (!u) return json(res, 401, { error: "Ingresa con tu usuario." });
+      return json(res, 200, vistaPersonal(estado, u.rol));
     }
 
     const seguir = ruta.match(/^\/api\/pedido\/([A-Za-z0-9]{6})$/);
@@ -135,10 +283,11 @@ const server = http.createServer(async (req, res) => {
     if (ruta === "/api/stream") {
       const mesa = mesaValida(url.searchParams.get("mesa"));
       const rol = mesa ? "mesa" : url.searchParams.get("web") ? "web" : "personal";
-      if (rol === "personal" && !esPersonal(req, url)) return json(res, 401, { error: "Clave del personal requerida." });
+      const usuario = rol === "personal" ? sesion(req, url) : null;
+      if (rol === "personal" && !usuario) return json(res, 401, { error: "Ingresa con tu usuario." });
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive", "X-Accel-Buffering": "no" });
-      const c = { res, rol, mesa };
-      res.write(`data: ${JSON.stringify(vistaPara(rol, mesa))}\n\n`);
+      const c = { res, rol, mesa, usuario };
+      res.write(`data: ${JSON.stringify(vistaPara(c))}\n\n`);
       conectados.add(c);
       const ping = setInterval(() => res.write(": ping\n\n"), 25000);
       req.on("close", () => { clearInterval(ping); conectados.delete(c); });
@@ -147,13 +296,12 @@ const server = http.createServer(async (req, res) => {
 
     if (ruta === "/api/accion" && req.method === "POST") {
       const accion = await leerCuerpo(req, 200000);
-      const personal = esPersonal(req, url);
+      const usuario = sesion(req, url);
+      const personal = !!usuario;
       let mesaCliente = null;
-      if (!personal && accion.tipo === "pedidoWeb") {
-        // Pedido por internet: sin mesa; la lógica exige pago en línea y valida todo
-        const resultado = await enCola(() => ejecutar(accion));
-        return json(res, 200, { resultado: { codigo: resultado.codigo, comprobante: resultado.comprobante } });
-      }
+      if (personal && !puede(estado, usuario.rol, accion))
+        return json(res, 403, { error: `Tu área (${ROLES[usuario.rol].nombre}) no puede hacer esta acción.` });
+      if (!personal && accion.tipo === "pedidoWeb") return pedidoWebPublico(res, accion);
       if (!personal) {
         // Un cliente (QR) solo puede hacer estas acciones y solo para su mesa
         mesaCliente = mesaValida(req.headers["x-mesa"]);
@@ -167,7 +315,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       const resultado = await enCola(() => ejecutar(accion));
-      return json(res, 200, { estado: personal ? estado : vistaPublica(estado, mesaCliente), resultado });
+      return json(res, 200, { estado: personal ? vistaPersonal(estado, usuario.rol) : vistaPublica(estado, mesaCliente), resultado });
     }
 
     const foto = ruta.match(/^\/api\/fotos\/([^/]+)$/);
@@ -179,7 +327,8 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, { "Content-Type": f.mime, "Cache-Control": "public, max-age=31536000, immutable" });
         return res.end(f.buffer);
       }
-      if (!esPersonal(req, url)) return json(res, 401, { error: "Clave del personal requerida." });
+      const u = sesion(req, url);
+      if (!u || u.rol !== "admin") return json(res, 403, { error: "Solo Administración puede cambiar fotos." });
       if (!estado.productos.some((p) => p.id === id)) return json(res, 404, { error: "Producto no encontrado." });
       let nuevaUrl = null;
       if (req.method === "POST") {
@@ -220,12 +369,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, "0.0.0.0", () => {
+server.listen(PORT, () => {   // sin host: escucha en IPv4 e IPv6 (localhost en Windows puede ser ::1)
   console.log("\n  La Brasa Restobar en línea");
   console.log(`  Datos:              ${db.tipo}`);
   console.log(`  En esta PC:         http://localhost:${PORT}`);
   console.log(`  Celulares (Wi-Fi):  http://${ipLocal()}:${PORT}`);
   console.log(`  Bot con IA:         ${ollama.activo ? `Ollama (${ollama.modelo})` : `sin IA, responde por reglas — Ollama ${ollama.motivo}`}`);
-  if (!process.env.CLAVE_PERSONAL) console.log("  Clave del personal: 1234  (cámbiala con la variable CLAVE_PERSONAL)");
+  console.log(`  Usuarios:           ${usuarios.filter((u) => u.activo).map((u) => u.usuario).join(", ")}`);
+  if (!process.env.CLAVE_PERSONAL) console.log("  (sin CLAVE_PERSONAL: la clave inicial de los usuarios es 1234; cámbiala en la pestaña Usuarios)");
   console.log("");
 });

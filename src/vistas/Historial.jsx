@@ -76,7 +76,7 @@ export default function VistaHistorial({ pos, onVer }) {
         <p className="cifra">{promedio ? promedio.toFixed(1) : "–"} <small className="vacio">/ 5 · {pos.resenas.length} reseñas</small></p>
 
         <div className="separador" />
-        {!confirmar
+        {pos.usuario && pos.usuario.rol === "admin" && (!confirmar
           ? <button className="btn" onClick={() => setConfirmar(true)}>Reiniciar datos de prueba</button>
           : (
             <div className="confirmar">
@@ -84,7 +84,7 @@ export default function VistaHistorial({ pos, onVer }) {
               <button className="btn peligro" onClick={() => { pos.reiniciar(); setConfirmar(false); }}>Sí, borrar</button>
               <button className="btn" onClick={() => setConfirmar(false)}>Cancelar</button>
             </div>
-          )}
+          ))}
       </aside>
     </div>
   );

@@ -39,13 +39,29 @@ function notificar(texto) {
   } catch (e) { /* sin notificaciones */ }
 }
 
-export function useAlertasMozo(pos, activo) {
+// Qué alertas recibe cada área
+const ALERTAS_POR_ROL = {
+  admin: ["listo", "mozo", "cuenta", "nuevo"],
+  mozo: ["listo", "mozo", "cuenta", "nuevo"],
+  caja: ["cuenta", "nuevo"],
+  delivery: ["listo-web"],
+  cocina: ["cocina"],
+};
+
+export function useAlertasMozo(pos, activo, rol = "mozo") {
+  const tiposRol = ALERTAS_POR_ROL[rol] || [];
   const [vistos, setVistos] = useState(() => leer("pos_alertas_vistas", []));
   const [sonido, setSonido] = useState(() => leer("pos_alertas_sonido", false));
   const conocidas = useRef(null);   // ids ya avisados (para sonar solo con las nuevas)
 
   // Armar la lista de alertas a partir de los datos en tiempo real
-  const alertas = [
+  const todas = [
+    ...pos.comandas.filter((c) => c.comprobanteId && c.estado === "nuevo").map((c) => ({
+      id: "cocina-" + c.id, tipo: "cocina", mesa: c.web ? "WEB" : c.mesa, desde: c.pagadoEn || c.creado, urgente: true,
+      texto: c.web ? `Nuevo pedido pagado: ${c.web.tipo === "delivery" ? "Delivery" : "Recojo"} #${c.web.codigo}` : `Nuevo pedido pagado: Mesa ${c.mesa}`,
+      detalle: c.items.map((i) => `${i.cant}× ${i.nombre}`).join(", "),
+      accion: "Empezar", hacer: () => pos.cambiarEstado(c.id, "preparando"),
+    })),
     ...pos.comandas.filter((c) => c.comprobanteId && c.estado === "listo").map((c) => {
       const w = c.web, delivery = w && w.tipo === "delivery";
       return {
@@ -68,6 +84,7 @@ export function useAlertasMozo(pos, activo) {
       accion: "Visto", hacer: () => setVistos((v) => { const n = [...v, c.id].slice(-200); guardar("pos_alertas_vistas", n); return n; }),
     })),
   ].sort((a, b) => new Date(a.desde) - new Date(b.desde));
+  const alertas = todas.filter((a) => tiposRol.includes(a.tipo) || (a.tipo === "listo" && tiposRol.includes("listo-web") && a.mesa === "WEB"));
 
   // Sonar / vibrar / notificar cuando aparece una alerta que no estaba antes
   const ids = alertas.map((a) => a.id).join("|");

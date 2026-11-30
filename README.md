@@ -11,16 +11,31 @@ el cliente escanea el QR de su mesa **con cualquier celular**, ve la carta con f
 | **Cliente** `#mesa-7` | Cliente (sin clave) | Carta con fotos, bot, pedido, seguimiento, llamar al mozo, boleta/factura, pago desde el celular o en caja, calificación. Solo ve SU mesa. |
 | **QR general** `#carta` | Cliente | El cliente elige su mesa y ve la carta. |
 | **Pide por internet** `#pedir` | Cliente (cualquier celular o PC) | **Delivery** (San Miguel, Magdalena del Mar, Pueblo Libre; mínimo S/ 30) o **recojo en el local**. Carta con fotos, datos de entrega, boleta o factura, **pago en línea** y código de seguimiento. |
+| **Mis datos** (en `#pedir`) | Cliente | Al pagar puede marcar **"Guardar mis datos para volver a pedir"** y crear un PIN de 4 dígitos. La próxima vez entra con **celular + PIN**: sus datos se llenan solos y ve **sus pedidos anteriores** con el botón **Pedir de nuevo**. |
 | **Seguimiento** `#seguir-ABC123` | Cliente | Pagado → Preparando → Listo → En camino → Entregado; se actualiza solo. |
-| **Mozo** | Personal | **Alertas con sonido, vibración y notificación**: pedido listo para servir (botón Entregado), nuevo pedido por QR, mesa que llama o pide la cuenta. Registra pedidos (pasan a cocina cuando se cobran). |
+| **Mozo** | Personal | **Estado de cada mesa** (libre, ocupada, cuenta cancelada, reservada): cuando el comensal se retira, el mozo pulsa **Liberar mesa**. **Alertas con sonido, vibración y notificación**: pedido listo para servir (botón Entregado), nuevo pedido por QR, mesa que llama o pide la cuenta. Registra pedidos (pasan a cocina cuando se cobran). |
 | **Cocina** | Personal | Pantalla oscura: **solo pedidos pagados**, con cronómetro desde el pago. |
 | **Delivery** | Personal | Pedidos por internet activos: nombre, celular (llamar / WhatsApp), dirección y referencia; botones **Despachar** y **Entregado**. |
 | **Caja** | Personal | Cobra lo pendiente de pago, valida RUC/DNI, calcula vuelto, emite B001/F001 y **envía el pedido a cocina**. |
 | **Comprobantes** | Personal | Historial, cierre de caja y reseñas. |
 | **Carta** | Personal | Agregar/editar productos, precios, "agotado" y **subir fotos reales**. |
 | **Mesas y QR** | Personal | QR por mesa + QR general, listos para imprimir. |
+| **Usuarios** | Administración | Crear, editar, cambiar clave y desactivar usuarios del personal. |
 
-Las vistas del personal piden la **clave del personal** (variable `CLAVE_PERSONAL`).
+### Acceso por área
+Cada área entra con **su propio usuario y clave** y solo ve sus pantallas:
+
+| Área | Usuario inicial | Ve |
+|---|---|---|
+| Administración | `admin` | Todo: Mozo, Cocina, Caja, Delivery, Comprobantes, Carta, Mesas y QR, Usuarios |
+| Caja | `caja` | Caja y Comprobantes |
+| Cocina | `cocina` | Cocina (no ve comprobantes ni datos de facturación) |
+| Mozo | `mozo` | Mozo |
+| Delivery | `delivery` | Delivery |
+
+La **clave inicial** de los 5 usuarios es el valor de `CLAVE_PERSONAL` (o `1234` si no la configuraste).
+Entra como `admin` → **Usuarios** y cambia cada clave; ahí también creas más mozos o cajeros (`mozo2`, `caja2`…).
+El servidor también revisa el área en cada acción: por ejemplo, Cocina no puede cobrar ni Mozo editar la carta.
 
 ---
 
@@ -30,7 +45,7 @@ npm install
 npm run build
 npm start
 ```
-Abre http://localhost:3000 (clave por defecto: `1234`). Sin `DATABASE_URL` los datos se guardan en
+Abre http://localhost:3000 y entra con usuario `admin` y clave `1234`. Sin `DATABASE_URL` los datos se guardan en
 `server/datos.json`, útil solo para practicar.
 
 Con Supabase (o PostgreSQL en tu PC) desde Windows PowerShell:
@@ -71,13 +86,15 @@ ni datos de clientes con esa clave; solo el servidor de la app accede (se conect
    - **Instance type:** Free
 3. En **Environment** agrega:
    - `DATABASE_URL` = la cadena **Session pooler** de Supabase (paso A)
-   - `CLAVE_PERSONAL` = una clave para el personal (no uses 1234)
+   - `CLAVE_PERSONAL` = la clave inicial de los usuarios admin, caja, cocina, mozo y delivery (no uses 1234)
+   - `CONSULTA_TOKEN` (opcional) = token de decolecta.com para llenar sola la boleta o factura con el DNI o RUC
+   - `SESION_SECRETO` = un texto largo al azar con el que se firman los **JWT** (si no lo pones, se calcula uno a partir de las otras variables)
 4. **Deploy**. Render te da una dirección como `https://la-brasa-restobar.onrender.com`.
 
 (También puedes usar **New → Blueprint**: el archivo `render.yaml` ya trae esta configuración.)
 
 ### Paso D — Dejarlo listo
-0. En el celular del mozo, abre la página, entra con la clave, ve a **Mozo** y pulsa **Activar alertas con sonido**
+0. En el celular del mozo, abre la página, entra con el usuario `mozo` y pulsa **Activar alertas con sonido**
    (el navegador exige ese toque para permitir sonido; acepta también las notificaciones).
 1. Abre tu dirección de Render, entra con la clave.
 2. **Carta** → sube la foto de cada producto (desde el celular puedes tomarla con la cámara).
@@ -122,12 +139,17 @@ Render no puede ejecutar Ollama, pero sí puede usar los modelos de Ollama en la
    - `OLLAMA_URL` = `https://ollama.com`
    - `OLLAMA_API_KEY` = tu API key
    - `OLLAMA_MODELO` = un modelo de la nube, por ejemplo `gpt-oss:120b`
-3. Revisa en ollama.com los límites y costos de su plan antes de abrirlo al público.
+3. Guarda y despliega. Abre `https://TU-PAGINA.onrender.com/api/info`: si dice `"bot":"ollama"` e `"ia":"conectado"`, ya funciona.
+   Si no, el campo `ia` dice qué falta: la API key, que la key no es válida, o que el modelo no existe
+   (en ese caso te lista los modelos que sí hay; copia uno exacto en `OLLAMA_MODELO`).
+   Los nombres para la API son los de https://ollama.com/search?c=cloud **sin** `-cloud` ni `:cloud` (por ejemplo `gpt-oss:120b`).
+4. Revisa en ollama.com los límites de uso de su plan gratuito antes de abrirlo al público.
+   Si se acaban, el bot sigue funcionando con las reglas; el servidor vuelve a probar la IA cada 5 minutos.
 
 (Otra opción: dejar el servidor en una PC del local con Ollama y publicarlo con un túnel como Cloudflare Tunnel.)
 
 ## Base de datos (PostgreSQL / Supabase, 3FN)
-20 tablas en **Tercera Forma Normal** + 6 vistas (importes, cocina, pedidos web, cierre de caja, carta). Diagrama entidad-relación,
+24 tablas en **Tercera Forma Normal** + 6 vistas (importes, cocina, pedidos web, cierre de caja, carta). Diagrama entidad-relación,
 diccionario de datos y justificación de 1FN, 2FN y 3FN en **[BASE_DE_DATOS.md](BASE_DE_DATOS.md)**.
 
 - `server/schema.sql`: tablas, catálogos SUNAT, vistas y seguridad.
@@ -139,12 +161,60 @@ Cada acción se guarda en una **transacción**, y la numeración de comprobantes
 ## Seguridad
 - Clientes: sin clave, solo ven la carta y su mesa; solo pueden pedir, avisar, pagar y calificar **su** mesa.
 - Precios: el servidor toma el precio de la base de datos, nunca del celular.
-- Personal: todas las demás vistas y acciones exigen `CLAVE_PERSONAL`.
+- Personal: usuario y clave por área; las claves y los PIN se guardan **cifrados** (scrypt), nunca en texto.
+- Sesiones con **JSON Web Token (JWT)**, estándar RFC 7519, firmado con **HS256** (ver abajo).
+- Cada área solo recibe los datos que necesita y el servidor rechaza acciones de otra área (error 403).
+- Tras 8 claves o PIN incorrectos seguidos, ese usuario o celular queda bloqueado 15 minutos.
+
+## Logo
+El logo de La Brasa (una llama sobre la parrilla) es un dibujo propio, hecho con código en `src/components/Logo.jsx`.
+Aparece en la barra del personal, en el ingreso, en la carta del cliente, en el pedido por internet, en los QR,
+en el ticket impreso (en blanco y negro) y en la pestaña del navegador (`public/favicon.svg`).
+
+**Para usar tu propio logo:** copia el archivo (por ejemplo `logo.png`, cuadrado) a la carpeta `public/` y en `src/data.js`
+cambia `logo: ""` por `logo: "/logo.png"`. Luego `npm run build` y sube los cambios.
+
+## Consulta automática de DNI y RUC
+Al escribir un **DNI (8 dígitos)** o un **RUC (11 dígitos)**, la página consulta RENIEC o SUNAT y llena sola la
+**razón social / nombre** y la **dirección fiscal**. Funciona en la mesa por QR, en el pedido por internet y en Caja.
+
+1. Crea una cuenta gratis en https://decolecta.com y copia tu token en https://decolecta.com/profile.
+2. En Render → Environment agrega `CONSULTA_TOKEN` con ese token y haz **Save, rebuild, and deploy**.
+3. Comprueba en `/api/info`: debe decir `"consultaDniRuc":"activa"`.
+
+- Antes de consultar, el RUC se valida con su dígito verificador, para no gastar consultas en números mal digitados.
+- Si SUNAT lo muestra de baja o como no habido, la página avisa pero deja emitir la factura.
+- Sin token, o si el servicio no responde, todo sigue funcionando: el cliente escribe sus datos a mano.
+- Cada consulta se guarda 24 horas en memoria y cada IP puede hacer 30 consultas cada 10 minutos (evita que alguien recorra DNI ajenos).
+- El token vive solo en el servidor (Render), nunca en el navegador ni en GitHub. Código en `server/consulta.js`.
+
+## Sesiones con JSON Web Token (JWT)
+Al ingresar, el servidor entrega un **JWT** y la página lo envía en cada petición
+(`Authorization: Bearer <token>`). Así la clave se escribe una sola vez.
+
+Un JWT tiene 3 partes separadas por puntos, cada una en base64url: `cabecera.datos.firma`
+
+| Parte | Contenido en este proyecto |
+|---|---|
+| Cabecera | `{"alg":"HS256","typ":"JWT"}` |
+| Datos (*payload*) | `{"sub":"4","tipo":"personal","rol":"mozo","iss":"la-brasa-restobar","iat":…,"exp":…}` |
+| Firma | HMAC-SHA256 de `cabecera.datos` con `SESION_SECRETO` |
+
+- `sub` = id del usuario o del cliente · `tipo` = personal o cliente · `iat` / `exp` = emitido / vence (segundos).
+- Vence en **30 días** (personal) y **180 días** (clientes que guardaron sus datos).
+- Los datos se pueden leer (pega un token en https://jwt.io), por eso **nunca llevan la clave**;
+  pero no se pueden cambiar: si alguien edita el `rol` o el `sub`, la firma no coincide y el servidor responde 401.
+- El servidor rechaza tokens con otro algoritmo (por ejemplo `alg: none`), de otro emisor o vencidos.
+- El área se vuelve a leer de la base en cada petición: si el admin desactiva a un usuario o le cambia el área, se aplica al instante.
+- Para cerrar **todas** las sesiones a la vez, cambia `SESION_SECRETO` en Render.
+- Se implementó con `node:crypto` (sin librerías), en `server/seguridad.js`.
 
 ## Estructura
 ```
 server/
-  server.js        API, tiempo real (SSE), fotos, clave del personal; sirve la web
+  server.js        API, tiempo real (SSE), fotos, ingreso por área y cuentas de clientes; sirve la web
+  consulta.js      consulta de DNI (RENIEC) y RUC (SUNAT)
+  seguridad.js     claves cifradas (scrypt), JSON Web Token (JWT HS256) y bloqueo por intentos
   db.js            PostgreSQL (DATABASE_URL) o archivo JSON de respaldo
   ollama.js        conexión del bot con Ollama (local o Ollama Cloud)
   schema.sql       tablas en 3FN, vistas y seguridad
@@ -157,7 +227,7 @@ src/
   utils.js         RUC/DNI, totales, monto en letras, recomendaciones
   qr.js            generador de códigos QR propio
   components/      Bot, Plato (foto o dibujo), FormComprobante, Ticket, QR
-  vistas/          Cliente, PedidoWeb (#pedir y seguimiento), Mozo, Cocina, Caja, Delivery, Historial, Productos, MesasQR
+  vistas/          Cliente, PedidoWeb (#pedir y seguimiento), Mozo, Cocina, Caja, Delivery, Historial, Productos, MesasQR, Usuarios
 public/fotos/      fotos de la carta inicial (<id>.jpg)
 render.yaml        configuración para Render
 ```
@@ -166,4 +236,4 @@ render.yaml        configuración para Render
 - **SUNAT:** se genera la representación impresa. Para validez legal, el servidor debe enviar el XML firmado
   a un OSE/PSE (p. ej. Nubefact) en la acción `emitir` y guardar el CDR.
 - **Pagos:** el pago desde el celular está simulado; en producción se integra una pasarela (Niubiz, Culqi, Izipay, Mercado Pago).
-- **Clave única:** todo el personal comparte una clave; el siguiente paso sería usuarios con roles (cajero, cocinero, administrador).
+- **Recuperar PIN:** si un cliente olvida su PIN, por ahora crea otra cuenta con otro celular o el administrador lo borra en la base; el siguiente paso sería enviar un código por SMS o WhatsApp.

@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from "react";
 import { EMISOR, IGV, METODOS_ONLINE, MESAS } from "../data.js";
 import { soles, calcularTotales, consolidar, validarCliente, armarCliente, categoriasDe } from "../utils.js";
 import Plato from "../components/Plato.jsx";
+import Logo from "../components/Logo.jsx";
 import FormComprobante, { DATOS_VACIOS } from "../components/FormComprobante.jsx";
 import ModalTicket from "../components/Ticket.jsx";
 import Bot from "../components/Bot.jsx";
@@ -52,9 +53,12 @@ export default function VistaCliente({ mesa, pos, onSalir }) {
   return (
     <div className="cliente">
       <header className="cli-top">
-        <div>
-          <strong>{EMISOR.nombreComercial}</strong>
-          <span className="cli-mesa">Mesa {mesa}</span>
+        <div className="cli-marca">
+          <Logo tam={40} />
+          <div>
+            <strong>{EMISOR.nombreComercial}</strong>
+            <span className="cli-mesa">Mesa {mesa}</span>
+          </div>
         </div>
         <button className="btn chico" onClick={llamarMozo}>Llamar al mozo</button>
       </header>
@@ -338,7 +342,7 @@ function Cuenta({ mesa, pos, abiertas, comp, onPagado, onVerTicket, onNuevo, avi
 export function ElegirMesa({ onElegir }) {
   return (
     <div className="cliente">
-      <header className="cli-top"><div><strong>{EMISOR.nombreComercial}</strong><span className="cli-mesa">Bienvenido</span></div></header>
+      <header className="cli-top"><div className="cli-marca"><Logo tam={40} /><div><strong>{EMISOR.nombreComercial}</strong><span className="cli-mesa">Bienvenido</span></div></div></header>
       <div className="cli-cuerpo">
         <h2 className="titulo-pago">¿En qué mesa estás?</h2>
         <p className="vacio">Toca tu número de mesa para ver la carta y pedir.</p>

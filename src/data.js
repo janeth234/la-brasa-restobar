@@ -6,6 +6,7 @@ export const EMISOR = {
   razonSocial: "INVERSIONES LA BRASA S.A.C.",
   nombreComercial: "La Brasa Restobar",
   siglas: "LB",
+  logo: "",        // opcional: tu propio logo, por ejemplo "logo.png" (el archivo va en la carpeta public/). Vacío = logo La Brasa
   direccion: "Av. La Marina 1234, San Miguel - Lima",
   telefono: "(01) 555-1234",
 };
@@ -18,6 +19,15 @@ export const NEGOCIO = {
   wifi: "Red: LaBrasa-Clientes · Clave: brasa2026",
   promociones: "Martes de alitas: 2 × 1 en alitas BBQ de 6 unidades. Jueves: jarra de chicha gratis por una parrilla familiar.",
 };
+// ACCESOS POR ÁREA: cada usuario del personal tiene un rol y solo ve sus pantallas
+export const ROLES = {
+  admin:    { nombre: "Administración", vistas: ["mozo", "cocina", "caja", "delivery", "comprobantes", "productos", "qr", "usuarios"] },
+  caja:     { nombre: "Caja",           vistas: ["caja", "comprobantes"] },
+  cocina:   { nombre: "Cocina",         vistas: ["cocina"] },
+  mozo:     { nombre: "Mozo",           vistas: ["mozo"] },
+  delivery: { nombre: "Delivery",       vistas: ["delivery"] },
+};
+
 // Pedidos por internet
 export const DISTRITOS_REPARTO = ["San Miguel", "Magdalena del Mar", "Pueblo Libre"];
 export const PEDIDO_MINIMO_DELIVERY = 30;   // soles

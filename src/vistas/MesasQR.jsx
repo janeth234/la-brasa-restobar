@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { MESAS, EMISOR } from "../data.js";
 import QR from "../components/QR.jsx";
+import Logo from "../components/Logo.jsx";
 
 /* Un QR por mesa. Al escanearlo, el celular abre la web en  <dirección>/#mesa-7
    - publicada en internet (Render): https://tu-restobar.onrender.com/  (se toma sola)
@@ -53,14 +54,14 @@ export default function VistaMesasQR({ modo }) {
       )}
       <div className="qrs">
         <article className="qr-card general web-qr">
-          <p className="qr-nombre">{EMISOR.nombreComercial}</p>
+          <p className="qr-nombre"><Logo tam={22} mono /> {EMISOR.nombreComercial}</p>
           <QR texto={`${final}#pedir`} size={150} />
           <p className="qr-mesa">Pide por internet</p>
           <p className="qr-sub">Delivery o recojo. Para redes sociales, volantes y la puerta del local</p>
           <a className="btn chico no-print" href="#pedir">Abrir la página</a>
         </article>
         <article className="qr-card general">
-          <p className="qr-nombre">{EMISOR.nombreComercial}</p>
+          <p className="qr-nombre"><Logo tam={22} mono /> {EMISOR.nombreComercial}</p>
           <QR texto={`${final}#carta`} size={150} />
           <p className="qr-mesa">Nuestra carta</p>
           <p className="qr-sub">Para la entrada o el mostrador: el cliente elige su mesa y pide</p>
@@ -68,7 +69,7 @@ export default function VistaMesasQR({ modo }) {
         </article>
         {MESAS.map((m) => (
           <article key={m} className="qr-card">
-            <p className="qr-nombre">{EMISOR.nombreComercial}</p>
+            <p className="qr-nombre"><Logo tam={22} mono /> {EMISOR.nombreComercial}</p>
             <QR texto={`${final}#mesa-${m}`} size={150} />
             <p className="qr-mesa">Mesa {m}</p>
             <p className="qr-sub">Escanea, pide y paga desde tu celular</p>

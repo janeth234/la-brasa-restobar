@@ -9,23 +9,45 @@ const URL_OLLAMA = (process.env.OLLAMA_URL || "http://localhost:11434").replace(
 const MODELO = process.env.OLLAMA_MODELO || "llama3.2";
 const CLAVE = process.env.OLLAMA_API_KEY || "";
 const ES_NUBE = /ollama\.com/.test(URL_OLLAMA);
+// Modelos de la nube usados desde la app de Ollama en tu PC (p. ej. gpt-oss:120b-cloud): tampoco admiten salida estructurada
+const MODELO_NUBE = ES_NUBE || /[-:]cloud$/.test(MODELO);
 const cabeceras = { "Content-Type": "application/json", ...(CLAVE ? { Authorization: `Bearer ${CLAVE}` } : {}) };
 
 export const ollama = { activo: false, modelo: MODELO, url: URL_OLLAMA, motivo: "sin revisar" };
 
-// ¿Está Ollama encendido y tiene el modelo descargado?
+// ¿Está Ollama encendido y tiene el modelo? En la nube, además prueba la API key con un saludo corto.
 export async function revisarOllama() {
   try {
-    const r = await fetch(`${URL_OLLAMA}/api/tags`, { headers: cabeceras, signal: AbortSignal.timeout(4000) });
+    if (ES_NUBE && !CLAVE) throw new Error("falta OLLAMA_API_KEY (créala en https://ollama.com/settings/keys)");
+    const r = await fetch(`${URL_OLLAMA}/api/tags`, { headers: cabeceras, signal: AbortSignal.timeout(8000) });
+    if (r.status === 401 || r.status === 403) throw new Error("la OLLAMA_API_KEY no es válida (revisa que la copiaste completa)");
     if (!r.ok) throw new Error(`respondió ${r.status}`);
     const { models = [] } = await r.json();
     const nombres = models.map((m) => m.name || m.model);
-    const tiene = ES_NUBE || nombres.some((n) => n === MODELO || n.startsWith(MODELO + ":"));
-    ollama.activo = tiene;
-    ollama.motivo = tiene ? "conectado" : `falta el modelo: ejecuta  ollama pull ${MODELO}`;
+    ollama.disponibles = nombres.slice(0, 15);
+    const tiene = nombres.some((n) => n === MODELO || n.startsWith(MODELO + ":") || n === MODELO + ":latest");
+    if (!tiene && (!ES_NUBE || nombres.length)) {
+      ollama.activo = false;
+      ollama.motivo = ES_NUBE
+        ? `el modelo "${MODELO}" no está en Ollama Cloud. Cambia OLLAMA_MODELO por uno de: ${nombres.slice(0, 8).join(", ")}`
+        : `falta el modelo: ejecuta  ollama pull ${MODELO}`;
+      return ollama;
+    }
+    if (ES_NUBE) {
+      const p = await fetch(`${URL_OLLAMA}/api/chat`, {
+        method: "POST", headers: cabeceras, signal: AbortSignal.timeout(30000),
+        body: JSON.stringify({ model: MODELO, stream: false, messages: [{ role: "user", content: "Responde solo: ok" }], options: { num_predict: 5 } }),
+      });
+      if (p.status === 401 || p.status === 403) throw new Error("la OLLAMA_API_KEY no es válida (revisa que la copiaste completa)");
+      if (p.status === 429) throw new Error("se acabó el uso gratis de Ollama Cloud por ahora (límite del plan)");
+      if (!p.ok) throw new Error(`el chat respondió ${p.status}`);
+    }
+    ollama.activo = true;
+    ollama.motivo = "conectado";
   } catch (e) {
     ollama.activo = false;
-    ollama.motivo = `no responde en ${URL_OLLAMA} (${e.message})`;
+    ollama.motivo = e.message.startsWith("falta") || e.message.startsWith("la ") || e.message.startsWith("se ") || e.message.startsWith("el ")
+      ? e.message : `no responde en ${URL_OLLAMA} (${e.message})`;
   }
   return ollama;
 }
@@ -44,7 +66,7 @@ const ESQUEMA = {
 
 const ESTADOS = { nuevo: "pagado, en cola de cocina", preparando: "en preparación", listo: "listo para servir", entregado: "entregado" };
 
-function instrucciones(estado, mesa) {
+export function instrucciones(estado, mesa) {
   const carta = estado.productos.filter((p) => p.disponible)
     .map((p) => `${p.id} | ${p.nombre} | ${p.cat} | S/ ${p.precio.toFixed(2)} | ${p.desc}`).join("\n");
   const pedidosMesa = estado.comandas.filter((c) => c.mesa === mesa);
@@ -94,7 +116,7 @@ export async function preguntarOllama(estado, mesa, mensaje, historial = []) {
   ];
   const cuerpo = {
     model: MODELO, messages: mensajes, stream: false, options: { temperature: 0.3 },
-    ...(ES_NUBE ? {} : { format: ESQUEMA }),   // Ollama Cloud no admite salidas estructuradas
+    ...(MODELO_NUBE ? {} : { format: ESQUEMA }),   // Ollama Cloud no admite salidas estructuradas
   };
   const r = await fetch(`${URL_OLLAMA}/api/chat`, {
     method: "POST", headers: cabeceras, body: JSON.stringify(cuerpo), signal: AbortSignal.timeout(45000),

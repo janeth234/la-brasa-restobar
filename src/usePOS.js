@@ -1,33 +1,35 @@
 import { useState, useEffect, useRef } from "react";
-import { aplicar, ESTADO_INICIAL, vistaPedidoWeb } from "./logica.js";
-import { PRODUCTOS_INICIALES } from "./data.js";
+import { aplicar, ESTADO_INICIAL, vistaPedidoWeb, vistaPersonal, historialClienteWeb } from "./logica.js";
+import { PRODUCTOS_INICIALES, ROLES } from "./data.js";
 
 /* Conexión con los datos del restobar.
    - MODO SERVIDOR (web publicada o npm start): los datos viven en la base de datos del servidor
      y llegan en tiempo real a todos los dispositivos.
        · rol "cliente"  (QR #mesa-7): sin clave, solo ve la carta y su propia mesa.
-       · rol "personal" (caja, cocina, mozo, carta): necesita la clave del personal.
-   - MODO DEMO (sin servidor): todo en este navegador (localStorage). */
+       · rol "web"      (#pedir): solo la carta; pedidos por internet y cuenta del cliente.
+       · rol "personal" (cada área): entra con SU usuario y clave y ve solo lo de su área.
+   - MODO DEMO (sin servidor): todo en este navegador (localStorage); el área se elige sin clave. */
 const CLAVE_LOCAL = "pos_estado";
+const leer = (k, def) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : def; } catch (e) { return def; } };
+const escribir = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* nada */ } };
 const leerLocal = () => {
-  let s;
-  try { s = { ...ESTADO_INICIAL, ...JSON.parse(localStorage.getItem(CLAVE_LOCAL) || "{}") }; } catch (e) { s = { ...ESTADO_INICIAL }; }
+  const s = { ...ESTADO_INICIAL, ...leer(CLAVE_LOCAL, {}) };
   if (!s.productos || !s.productos.length) s.productos = PRODUCTOS_INICIALES;
   return s;
 };
-const guardarLocal = (s) => { try { localStorage.setItem(CLAVE_LOCAL, JSON.stringify(s)); } catch (e) { /* lleno o sin storage */ } };
-const leerClave = () => { try { return localStorage.getItem("pos_clave") || ""; } catch (e) { return ""; } };
 
 export function usePOS({ rol, mesa }) {
   const [modo, setModo] = useState("cargando");          // "cargando" | "servidor" | "local"
   const [estado, setEstado] = useState(ESTADO_INICIAL);
-  const [clave, setClave] = useState(leerClave);
-  const [necesitaClave, setNecesitaClave] = useState(false);
-  const [errorClave, setErrorClave] = useState("");
-  const [info, setInfo] = useState(null);           // datos del servidor (¿bot con Ollama?)
+  const [sesion, setSesion] = useState(() => leer("pos_sesion", null));   // {token, usuario:{nombre, rol, …}}
+  const [errorIngreso, setErrorIngreso] = useState("");
+  const [info, setInfo] = useState(null);
   const modoRef = useRef("cargando");
   const estadoRef = useRef(estado);
   estadoRef.current = estado;
+  const token = sesion && sesion.token;
+
+  const guardarSesion = (s) => { escribir("pos_sesion", s); setSesion(s); };
 
   // 1. ¿Hay servidor?
   useEffect(() => {
@@ -46,25 +48,34 @@ export function usePOS({ rol, mesa }) {
       return () => window.removeEventListener("storage", f);
     }
     if (modo !== "servidor" || rol === "ninguno") return undefined;
+    if (rol === "personal" && !token) return undefined;
 
-    const qs = rol === "cliente" ? `mesa=${encodeURIComponent(mesa)}` : rol === "web" ? "web=1" : `clave=${encodeURIComponent(clave)}`;
+    const qs = rol === "cliente" ? `mesa=${encodeURIComponent(mesa)}` : rol === "web" ? "web=1" : `token=${encodeURIComponent(token)}`;
     let fuente = null, vivo = true;
+    if (rol === "personal")   // refresca nombre y área (Administración pudo cambiarlos)
+      fetch("/api/yo", { headers: { Authorization: `Bearer ${token}` } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => { if (vivo && j) guardarSesion({ token, usuario: j.usuario }); })
+        .catch(() => {});
     fetch(`/api/estado?${qs}`)
       .then((r) => {
-        if (r.status === 401) { setNecesitaClave(true); if (clave) setErrorClave("Clave incorrecta."); return null; }
+        if (r.status === 401) { guardarSesion(null); setErrorIngreso("Tu sesión venció. Vuelve a ingresar."); return null; }
         return r.json();
       })
       .then((s) => {
         if (!s || !vivo) return;
-        setNecesitaClave(false); setErrorClave(""); setEstado(s);
+        setEstado(s);
         fuente = new EventSource(`/api/stream?${qs}`);
         fuente.onmessage = (ev) => setEstado(JSON.parse(ev.data));
       })
       .catch(() => {});
     return () => { vivo = false; if (fuente) fuente.close(); };
-  }, [modo, rol, mesa, clave]);
+  }, [modo, rol, mesa, token]);
 
-  const cabeceras = () => ({ "Content-Type": "application/json", "x-clave": rol === "personal" ? clave : "", "x-mesa": mesa || "" });
+  const cabeceras = () => ({
+    "Content-Type": "application/json", "x-mesa": mesa || "",
+    ...(rol === "personal" && token ? { Authorization: `Bearer ${token}` } : {}),
+  });
 
   // Ejecuta una acción del negocio y devuelve su resultado (p. ej. el comprobante emitido)
   const accion = async (tipo, datos) => {
@@ -78,7 +89,7 @@ export function usePOS({ rol, mesa }) {
     const { estado: nuevo, resultado } = aplicar(estadoRef.current, { tipo, datos });
     estadoRef.current = nuevo;
     setEstado(nuevo);
-    guardarLocal(nuevo);
+    escribir(CLAVE_LOCAL, nuevo);
     return resultado;
   };
   const enSegundoPlano = (tipo, datos) => accion(tipo, datos).catch((e) => console.error(e));
@@ -105,16 +116,107 @@ export function usePOS({ rol, mesa }) {
     await accion("fijarFoto", { id, foto: null });
   };
 
-  const entrar = (c) => {
-    if (c && c === clave) { setErrorClave("Clave incorrecta."); return; }
-    try { localStorage.setItem("pos_clave", c); } catch (e) { /* nada */ }
-    setErrorClave(""); setClave(c);
+  /* ---------- ingreso del personal por área ---------- */
+  const entrar = async (usuario, clave) => {
+    setErrorIngreso("");
+    try {
+      const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ usuario, clave }) });
+      const j = await r.json();
+      if (!r.ok) return setErrorIngreso(j.error || "No se pudo ingresar.");
+      guardarSesion({ token: j.token, usuario: j.usuario });
+    } catch (e) { setErrorIngreso("No hay conexión con el servidor."); }
   };
-  const salir = () => { entrar(""); setNecesitaClave(true); setEstado(ESTADO_INICIAL); };
+  // Modo demo: se entra a un área sin clave (solo para mostrar el sistema)
+  const entrarDemo = (r) => guardarSesion({ token: null, usuario: { nombre: ROLES[r].nombre, rol: r, usuario: r, demo: true } });
+  const salir = () => { guardarSesion(null); setEstado(modoRef.current === "local" ? leerLocal() : ESTADO_INICIAL); };
+
+  const usuario = sesion && sesion.usuario;
+  const necesitaIngreso = rol === "personal" && modo !== "cargando" &&
+    (!usuario || (modo === "servidor" && !token) || (modo === "local" && !usuario.demo));
+
+  /* ---------- administración de usuarios (solo Administración, con servidor) ---------- */
+  const listarUsuarios = async () => {
+    if (modoRef.current !== "servidor") return Object.entries(ROLES).map(([k, v], i) => ({ id: i + 1, usuario: k, nombre: v.nombre, rol: k, activo: true }));
+    const r = await fetch("/api/usuarios", { headers: cabeceras() });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    return j.usuarios;
+  };
+  const guardarUsuario = async (u) => {
+    if (modoRef.current !== "servidor") throw new Error("En la demo no se guardan usuarios: funciona con el servidor (npm start o Render).");
+    const r = await fetch("/api/usuarios", { method: "POST", headers: cabeceras(), body: JSON.stringify(u) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    return j.usuarios;
+  };
+
+  /* ---------- cliente web: guardar datos para volver a pedir ---------- */
+  const cuentasDemo = () => leer("pos_demo_cuentas", {});
+  const respuestaDemo = (tel) => {
+    const c = cuentasDemo()[tel];
+    return { token: "demo:" + tel, cliente: c.datos, historial: historialClienteWeb(estadoRef.current, "d" + tel) };
+  };
+  const ingresarCliente = async (telefono, pin) => {
+    if (modoRef.current === "servidor") {
+      const r = await fetch("/api/cliente/ingresar", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ telefono, pin }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error);
+      return j;
+    }
+    const c = cuentasDemo()[telefono];
+    if (!c || c.pin !== pin) throw new Error("Celular o PIN incorrectos.");
+    return respuestaDemo(telefono);
+  };
+  const cuentaCliente = async (tk) => {
+    if (!tk) return null;
+    if (modoRef.current === "servidor") {
+      const r = await fetch("/api/cliente/yo", { headers: { Authorization: `Bearer ${tk}` } });
+      return r.ok ? r.json() : null;
+    }
+    const tel = String(tk).replace(/^demo:/, "");
+    return cuentasDemo()[tel] ? respuestaDemo(tel) : null;
+  };
+  // Pedido por internet. datos.cuenta = {token} o {guardar: true, pin}. Devuelve {codigo, comprobante, cuenta}
+  const pedidoWeb = async (datos) => {
+    if (modoRef.current === "servidor") {
+      const r = await fetch("/api/accion", { method: "POST", headers: cabeceras(), body: JSON.stringify({ tipo: "pedidoWeb", datos }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "Error del servidor");
+      return { ...j.resultado, cuenta: j.cuenta };
+    }
+    const { cuenta = {}, ...d } = datos;
+    const cuentas = cuentasDemo();
+    let tel = null, nueva = false;
+    if (cuenta.token && String(cuenta.token).startsWith("demo:")) tel = cuenta.token.slice(5);
+    else if (cuenta.guardar) {
+      tel = d.entrega.telefono;
+      if (!/^\d{4}$/.test(String(cuenta.pin || ""))) throw new Error("El PIN debe tener 4 números.");
+      if (cuentas[tel]) throw new Error("Ese celular ya tiene datos guardados. Ingresa con tu celular y PIN para usarlos.");
+      nueva = true;
+    }
+    const r = await accion("pedidoWeb", { ...d, ...(tel ? { clienteWebId: "d" + tel } : {}) });
+    if (tel) {
+      const e = d.entrega, dc = d.datosCliente || {};
+      const previo = cuentas[tel] || {};
+      cuentas[tel] = {
+        pin: nueva ? cuenta.pin : previo.pin,
+        datos: { nombre: e.nombre, telefono: tel,
+          distrito: e.tipo === "delivery" ? e.distrito : (previo.datos || {}).distrito || "",
+          direccion: e.tipo === "delivery" ? e.direccion : (previo.datos || {}).direccion || "",
+          referencia: e.tipo === "delivery" ? e.referencia : (previo.datos || {}).referencia || "",
+          comp: { tipo: dc.tipo || "boleta", doc: dc.doc || "", nombre: dc.nombre || "", direccion: dc.direccion || "" } },
+      };
+      escribir("pos_demo_cuentas", cuentas);
+    }
+    return { codigo: r.codigo, comprobante: r.comprobante, cuenta: tel ? { ...respuestaDemo(tel), nueva } : null };
+  };
+
+  // En modo demo, cada área ve solo lo suyo igual que con servidor
+  const visible = rol === "personal" && usuario && modo === "local" ? vistaPersonal(estado, usuario.rol) : estado;
 
   return {
-    ...estado,
-    modo, necesitaClave, errorClave, entrar, salir,
+    ...visible,
+    modo, usuario, necesitaIngreso, errorIngreso, entrar, entrarDemo, salir,
     botIA: !!(info && info.bot === "ollama"), modeloIA: info && info.modelo,
     pedidosDe: (m) => estado.comandas.filter((c) => c.mesa === m),                 // por pagar y en cocina
     porPagarDe: (m) => estado.comandas.filter((c) => c.mesa === m && !c.comprobanteId),
@@ -122,10 +224,11 @@ export function usePOS({ rol, mesa }) {
     cambiarEstado: (id, est) => enSegundoPlano("cambiarEstado", { id, estado: est }),
     solicitar: (m, tipo, datos) => enSegundoPlano("solicitar", { mesa: m, tipo, datos }),
     atender: (id) => enSegundoPlano("atender", { id }),
+    estadoMesa: (m, est) => accion("estadoMesa", { mesa: m, estado: est }),   // lanza error si no se puede
     calificar: (m, estrellas, comentario, compId) => enSegundoPlano("calificar", { mesa: m, estrellas, comentario, compId }),
     reiniciar: () => enSegundoPlano("reiniciar"),
     emitir: (datos) => accion("emitir", datos),                        // devuelve el comprobante
-    pedidoWeb: (datos) => accion("pedidoWeb", datos),                  // devuelve {codigo, comprobante}
+    pedidoWeb, ingresarCliente, cuentaCliente,
     // Seguimiento de un pedido por internet; null si ya se entregó o no existe
     seguirPedido: async (codigo) => {
       if (modoRef.current === "servidor") {
@@ -138,6 +241,6 @@ export function usePOS({ rol, mesa }) {
     },
     guardarProducto: (producto) => accion("guardarProducto", { producto }),
     eliminarProducto: (id) => accion("eliminarProducto", { id }),
-    subirFoto, quitarFoto,
+    subirFoto, quitarFoto, listarUsuarios, guardarUsuario,
   };
 }

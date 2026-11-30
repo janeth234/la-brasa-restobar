@@ -55,9 +55,39 @@ CREATE TABLE IF NOT EXISTS estados_comanda (
   orden        SMALLINT     NOT NULL UNIQUE
 );
 
+-- Estado de la mesa que marca el mozo: libre, ocupada, cuenta cancelada (pagó), reservada
+CREATE TABLE IF NOT EXISTS estados_mesa (
+  codigo       VARCHAR(10)  PRIMARY KEY,
+  descripcion  VARCHAR(40)  NOT NULL,
+  orden        SMALLINT     NOT NULL UNIQUE
+);
+INSERT INTO estados_mesa (codigo, descripcion, orden) VALUES
+  ('libre', 'Libre', 1), ('ocupada', 'Ocupada', 2), ('cancelada', 'Cuenta cancelada, por liberar', 3), ('reservada', 'Reservada', 4)
+ON CONFLICT (codigo) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS mesas (
   id           SMALLINT     PRIMARY KEY,           -- número de mesa
   activa       BOOLEAN      NOT NULL DEFAULT TRUE
+);
+-- estado actual de cada mesa (depende solo de la mesa: 3FN)
+ALTER TABLE mesas ADD COLUMN IF NOT EXISTS estado VARCHAR(10) NOT NULL DEFAULT 'libre' REFERENCES estados_mesa(codigo);
+ALTER TABLE mesas ADD COLUMN IF NOT EXISTS estado_desde TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- =====================================================================
+-- 1b. PERSONAL: ACCESOS POR ÁREA
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS roles (
+  codigo       VARCHAR(10)  PRIMARY KEY,            -- admin, caja, cocina, mozo, delivery
+  nombre       VARCHAR(30)  NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS usuarios (
+  id           SERIAL       PRIMARY KEY,
+  usuario      VARCHAR(30)  NOT NULL UNIQUE CHECK (usuario ~ '^[a-z0-9._-]{3,30}$'),
+  nombre       VARCHAR(60)  NOT NULL,
+  rol          VARCHAR(10)  NOT NULL REFERENCES roles(codigo),
+  clave_hash   VARCHAR(200) NOT NULL,                -- scrypt + sal, nunca la clave en texto
+  activo       BOOLEAN      NOT NULL DEFAULT TRUE,
+  creado       TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
 -- =====================================================================
@@ -157,6 +187,20 @@ CREATE TABLE IF NOT EXISTS distritos_reparto (
   activo       BOOLEAN      NOT NULL DEFAULT TRUE
 );
 
+-- Cuenta del cliente web: guarda sus datos para volver a pedir (entra con celular + PIN)
+CREATE TABLE IF NOT EXISTS clientes_web (
+  id                 SERIAL       PRIMARY KEY,
+  telefono           CHAR(9)      NOT NULL UNIQUE CHECK (telefono ~ '^9[0-9]{8}$'),
+  nombre             VARCHAR(80)  NOT NULL,
+  pin_hash           VARCHAR(200) NOT NULL,                       -- scrypt + sal
+  distrito_id        SMALLINT     REFERENCES distritos_reparto(id), -- dirección habitual
+  direccion          VARCHAR(200),
+  referencia         VARCHAR(200),
+  tipo_comprobante   CHAR(2)      REFERENCES tipos_comprobante(codigo), -- boleta o factura preferida
+  cliente_id         INTEGER      REFERENCES clientes(id),         -- DNI/RUC para el comprobante
+  creado             TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
 -- Datos de contacto y entrega de un pedido hecho desde la página web
 CREATE TABLE IF NOT EXISTS pedidos_web (
   id                 VARCHAR(20)  PRIMARY KEY,
@@ -167,9 +211,12 @@ CREATE TABLE IF NOT EXISTS pedidos_web (
   distrito_id        SMALLINT     REFERENCES distritos_reparto(id),
   direccion          VARCHAR(200),
   referencia         VARCHAR(200),
+  cliente_web_id     INTEGER      REFERENCES clientes_web(id),    -- NULL = pidió sin guardar sus datos
   creado             TIMESTAMPTZ  NOT NULL DEFAULT now(),
   CHECK (tipo_entrega = 'recojo' OR (distrito_id IS NOT NULL AND direccion IS NOT NULL))
 );
+ALTER TABLE pedidos_web ADD COLUMN IF NOT EXISTS cliente_web_id INTEGER REFERENCES clientes_web(id);   -- bases anteriores
+CREATE INDEX IF NOT EXISTS idx_pedidos_web_cliente ON pedidos_web (cliente_web_id);
 
 -- =====================================================================
 -- 5. PEDIDOS (COMANDAS)
@@ -264,6 +311,8 @@ UPDATE estados_comanda SET orden = 5, descripcion = 'Entregado' WHERE codigo = '
 INSERT INTO estados_comanda (codigo, descripcion, orden) VALUES ('en_camino', 'En camino (delivery)', 4) ON CONFLICT DO NOTHING;
 UPDATE estados_comanda SET descripcion = 'Pagado, en cola de cocina' WHERE codigo = 'nuevo';
 UPDATE estados_comanda SET descripcion = 'Listo' WHERE codigo = 'listo';
+INSERT INTO roles (codigo, nombre) VALUES ('admin', 'Administración'), ('caja', 'Caja'), ('cocina', 'Cocina'),
+  ('mozo', 'Mozo'), ('delivery', 'Delivery') ON CONFLICT (codigo) DO NOTHING;
 INSERT INTO distritos_reparto (nombre) VALUES ('San Miguel'), ('Magdalena del Mar'), ('Pueblo Libre')
   ON CONFLICT (nombre) DO NOTHING;
 
@@ -301,7 +350,7 @@ SELECT c.id, c.serie, c.numero, s.tipo_comprobante, tc.nombre AS tipo_nombre,
        ROUND(t.total / (1 + c.tasa_igv), 2)          AS op_gravada,
        t.total - ROUND(t.total / (1 + c.tasa_igv), 2) AS igv,
        t.total,
-       pw.codigo AS codigo_web, pw.tipo_entrega
+       pw.codigo AS codigo_web, pw.tipo_entrega, pw.cliente_web_id
 FROM comprobantes c
 JOIN series s             ON s.serie = c.serie
 JOIN tipos_comprobante tc ON tc.codigo = s.tipo_comprobante
@@ -374,9 +423,9 @@ ORDER BY c.orden, p.orden;
 DO $$
 DECLARE t TEXT;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['tipos_documento', 'tipos_comprobante', 'metodos_pago', 'estados_comanda', 'mesas',
+  FOREACH t IN ARRAY ARRAY['tipos_documento', 'tipos_comprobante', 'metodos_pago', 'estados_comanda', 'estados_mesa', 'mesas',
     'categorias', 'productos', 'producto_fotos', 'etiquetas', 'producto_etiquetas', 'clientes', 'series',
-    'comprobantes', 'pagos', 'comandas', 'comanda_items', 'solicitudes', 'resenas', 'distritos_reparto', 'pedidos_web'] LOOP
+    'comprobantes', 'pagos', 'comandas', 'comanda_items', 'solicitudes', 'resenas', 'distritos_reparto', 'pedidos_web', 'roles', 'usuarios', 'clientes_web'] LOOP
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
       EXECUTE format('REVOKE ALL ON TABLE public.%I FROM anon', t);
@@ -403,6 +452,11 @@ ALTER VIEW v_cocina SET (security_invoker = on);
 ALTER VIEW v_pedidos_web SET (security_invoker = on);
 
 
+-- =====================================================================
+--  DATOS INICIALES
+--  (Los usuarios del personal los crea el servidor al arrancar,
+--   con la clave cifrada; clave inicial = CLAVE_PERSONAL o 1234)
+-- =====================================================================
 -- Datos iniciales de La Brasa Restobar (generado desde src/data.js)
 -- Ejecutar DESPUÉS de schema.sql. Se puede ejecutar varias veces sin duplicar datos.
 BEGIN;
