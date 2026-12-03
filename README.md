@@ -10,7 +10,7 @@ el cliente escanea el QR de su mesa **con cualquier celular**, ve la carta con f
 | **Bot** (botón "¿Te ayudo?") | Cliente | Chat que recomienda, **toma pedidos escritos** ("2 royal y una Inca Kola grande"), dice el estado del pedido y la cuenta, responde horario/delivery/pagos y llama al mozo. Con **Ollama** conversa con IA. |
 | **Cliente** `#mesa-7` | Cliente (sin clave) | Carta con fotos, bot, pedido, seguimiento, llamar al mozo, boleta/factura, pago desde el celular o en caja, calificación. Solo ve SU mesa. |
 | **QR general** `#carta` | Cliente | El cliente elige su mesa y ve la carta. |
-| **Pide por internet** `#pedir` | Cliente (cualquier celular o PC) | **Delivery** (San Miguel, Magdalena del Mar, Pueblo Libre; mínimo S/ 30) o **recojo en el local**. Carta con fotos, datos de entrega, boleta o factura, **pago en línea** y código de seguimiento. |
+| **Pide por internet** `#pedir` | Cliente (cualquier celular o PC) | **Delivery** (Cercado de Arequipa, Yanahuara, Cayma, José Luis Bustamante y Rivero; mínimo S/ 30) o **recojo en el local**. Carta con fotos, datos de entrega, boleta o factura, **pago en línea** y código de seguimiento. |
 | **Mis datos** (en `#pedir`) | Cliente | Al pagar puede marcar **"Guardar mis datos para volver a pedir"** y crear un PIN de 4 dígitos. La próxima vez entra con **celular + PIN**: sus datos se llenan solos y ve **sus pedidos anteriores** con el botón **Pedir de nuevo**. |
 | **Seguimiento** `#seguir-ABC123` | Cliente | Pagado → Preparando → Listo → En camino → Entregado; se actualiza solo. |
 | **Mozo** | Personal | **Estado de cada mesa** (libre, ocupada, cuenta cancelada, reservada): cuando el comensal se retira, el mozo pulsa **Liberar mesa**. **Alertas con sonido, vibración y notificación**: pedido listo para servir (botón Entregado), nuevo pedido por QR, mesa que llama o pide la cuenta. Registra pedidos (pasan a cocina cuando se cobran). |
@@ -149,7 +149,7 @@ Render no puede ejecutar Ollama, pero sí puede usar los modelos de Ollama en la
 (Otra opción: dejar el servidor en una PC del local con Ollama y publicarlo con un túnel como Cloudflare Tunnel.)
 
 ## Base de datos (PostgreSQL / Supabase, 3FN)
-24 tablas en **Tercera Forma Normal** + 6 vistas (importes, cocina, pedidos web, cierre de caja, carta). Diagrama entidad-relación,
+27 tablas en **Tercera Forma Normal** + 6 vistas (importes, cocina, pedidos web, cierre de caja, carta). Diagrama entidad-relación,
 diccionario de datos y justificación de 1FN, 2FN y 3FN en **[BASE_DE_DATOS.md](BASE_DE_DATOS.md)**.
 
 - `server/schema.sql`: tablas, catálogos SUNAT, vistas y seguridad.
@@ -165,6 +165,33 @@ Cada acción se guarda en una **transacción**, y la numeración de comprobantes
 - Sesiones con **JSON Web Token (JWT)**, estándar RFC 7519, firmado con **HS256** (ver abajo).
 - Cada área solo recibe los datos que necesita y el servidor rechaza acciones de otra área (error 403).
 - Tras 8 claves o PIN incorrectos seguidos, ese usuario o celular queda bloqueado 15 minutos.
+
+## Panel de Administración (control de todo el negocio)
+Al entrar como `admin` se abre la pestaña **Panel**, con 4 secciones:
+
+| Sección | Qué muestra |
+|---|---|
+| **En vivo** | Ventas de hoy, mesas ocupadas, lo que falta cobrar, pedidos en cocina, la espera más larga, deliveries, avisos de mesas, poco stock y agotados |
+| **Ventas** | Hoy, ayer, 7 días, este mes, 30 días o fechas a elección: total, comprobantes, ticket promedio, por método de pago, por canal (caja, QR, internet), por día, por hora, productos más vendidos y la lista de comprobantes |
+| **Cierre de caja** | Arqueo del día: totales por método, **efectivo esperado** vs **efectivo contado** (sobra / falta / cuadra), nota, imprimir y el historial de cierres |
+| **Bitácora** | Quién hizo qué y a qué hora: ingresos (y claves incorrectas), pedidos, cobros, cambios de estado, mesas, stock, precios, fotos, usuarios y cierres. Filtro por área y buscador |
+
+Todo se guarda en la base: tablas `bitacora` y `cierres_caja` (el efectivo esperado no se guarda, se calcula de los pagos del día: vista `v_cierres_caja`).
+Solo Administración puede ver el panel (las demás áreas reciben 403).
+
+## Disponibilidad de platos
+**Cocina** y **Administración** marcan un plato como *Disponible* o *Agotado* (Cocina: panel **Disponibilidad de platos**, debajo de las comandas; Administración: pestaña **Carta**).
+Un plato agotado desaparece al instante de la carta del QR, del mozo, del pedido por internet y del bot. Cocina no puede cambiar precios ni el stock.
+
+## Control de stock
+En **Carta → Editar → Stock** el administrador decide qué productos llevan control:
+**+ Ingreso** (llegó mercadería), **− Merma** (se malogró o se perdió) y **Fijar conteo** (inventario físico).
+
+- El stock se **descuenta al cobrar** (primero se paga). Los pedidos registrados y aún sin pagar **reservan** unidades.
+- Si un cliente pide más de lo que queda, ve *"Solo quedan 2 de …"*. Con stock 0 el producto sale solo de la carta y vuelve al reponer.
+- Con 5 o menos, la carta del cliente muestra *"¡Quedan N!"* y el administrador ve el aviso **Poco stock**.
+- Cada entrada y salida queda en la tabla `movimientos_stock` (y en el panel **Inventario**). El stock actual es la suma de los movimientos (vista `v_stock`).
+- Solo **Administración** puede mover el stock. Los productos sin control se venden sin límite.
 
 ## Logo
 El logo de La Brasa (una llama sobre la parrilla) es un dibujo propio, hecho con código en `src/components/Logo.jsx`.

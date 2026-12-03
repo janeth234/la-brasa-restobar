@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from "react";
+import { categoriasDe } from "../utils.js";
+import { conStock } from "../logica.js";
 
 const reloj = (iso) => {
   const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
@@ -20,6 +22,7 @@ export default function VistaCocina({ pos }) {
     ["listo", "Listas para servir", "Entregado", "entregado"],
   ];
   return (
+    <>
     <div className="kds">
       {columnas.map(([estado, titulo, accion, siguiente]) => {
         const lista = pos.comandas.filter((c) => c.comprobanteId && c.estado === estado);
@@ -53,5 +56,48 @@ export default function VistaCocina({ pos }) {
         );
       })}
     </div>
+    <PanelDisponibilidad pos={pos} />
+    </>
+  );
+}
+
+/* Disponibilidad de platos: cocina marca lo que se acabó y desaparece al instante
+   de la carta del QR, del mozo, del pedido por internet y del bot */
+function PanelDisponibilidad({ pos }) {
+  const [abierto, setAbierto] = useState(false);
+  const [error, setError] = useState("");
+  const agotados = pos.productos.filter((p) => !p.disponible || p.stock === 0);
+  const cambiar = async (p) => {
+    setError("");
+    try { await pos.disponibilidad(p.id, !p.disponible); } catch (e) { setError(e.message); }
+  };
+  return (
+    <section className="panel disponibilidad">
+      <div className="fila-titulo">
+        <h2>Disponibilidad de platos {agotados.length > 0 && <span className="badge">{agotados.length} agotados</span>}</h2>
+        <button className="btn chico" onClick={() => setAbierto(!abierto)} aria-expanded={abierto}>{abierto ? "Ocultar" : "Marcar agotados"}</button>
+      </div>
+      {!abierto && (agotados.length
+        ? <p className="vacio">Agotados ahora: {agotados.map((p) => p.nombre).join(", ")}</p>
+        : <p className="vacio">Todos los platos están disponibles. Si algo se acaba, márcalo aquí y desaparece de la carta al instante.</p>)}
+      {error && <p className="err">{error}</p>}
+      {abierto && categoriasDe(pos.productos).map((c) => (
+        <div key={c} className="disp-grupo">
+          <h3>{c}</h3>
+          <div className="disp-lista">
+            {pos.productos.filter((p) => p.cat === c).map((p) => {
+              const sinStock = conStock(p) && p.stock === 0;
+              return (
+                <button key={p.id} className={"disp-item" + (p.disponible && !sinStock ? " on" : "")} onClick={() => cambiar(p)}
+                  aria-pressed={p.disponible} title={sinStock ? "Sin stock: Administración debe reponerlo" : ""}>
+                  <span>{p.nombre}</span>
+                  <b>{sinStock ? "Sin stock" : p.disponible ? "Disponible" : "Agotado"}</b>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </section>
   );
 }

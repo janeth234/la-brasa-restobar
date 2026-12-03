@@ -141,15 +141,43 @@ async function abrirPostgres(url) {
     direccion: r.direccion || "",
   } : null);
   const items = (lista) => (lista || []).map((i) => ({ id: i.id, nombre: i.nombre, precio: num(i.precio), cant: num(i.cant) }));
+  const SQL_COMPROBANTES = `
+          SELECT v.id, v.serie, v.numero, v.tipo_comprobante, v.fecha_emision, v.mesa_id, v.origen, v.codigo_web, v.tipo_entrega, v.cliente_web_id,
+                 v.tipo_documento, v.numero_documento, v.cliente, v.direccion,
+                 mp.nombre AS metodo, pg.monto, pg.monto_recibido, pg.numero_operacion,
+                 COALESCE((SELECT json_agg(json_build_object('id', d.producto_id, 'nombre', d.descripcion,
+                           'precio', d.precio_unitario, 'cant', d.cantidad) ORDER BY d.descripcion)
+                           FROM v_comprobante_detalle d WHERE d.comprobante_id = v.id), '[]'::json) AS items
+          FROM v_comprobantes v
+          LEFT JOIN pagos pg ON pg.comprobante_id = v.id
+          LEFT JOIN metodos_pago mp ON mp.id = pg.metodo_pago_id`;
+  const mapComprobante = (r) => {
+    const its = items(r.items);
+    const tot = calcularTotales(its);   // los importes se calculan del detalle (no se guardan)
+    return {
+      id: r.id, tipo: r.tipo_comprobante === "01" ? "factura" : "boleta", serie: r.serie.trim(),
+      numero: String(r.numero).padStart(8, "0"), fecha: iso(r.fecha_emision), mesa: r.mesa_id ? String(r.mesa_id) : null, origen: r.origen,
+      ...(r.codigo_web ? { web: { codigo: r.codigo_web.trim(), tipo: r.tipo_entrega, ...(r.cliente_web_id ? { clienteWebId: num(r.cliente_web_id) } : {}) } } : {}),
+      cliente: r.numero_documento
+        ? { tipoDoc: NOMBRE_DOC[r.tipo_documento], doc: r.numero_documento, nombre: r.cliente, ...(r.direccion ? { direccion: r.direccion } : {}) }
+        : { tipoDoc: "-", doc: "-", nombre: SIN_NOMBRE },
+      items: its, ...tot, letras: montoEnLetras(tot.total),
+      pago: {
+        metodo: r.metodo, recibido: num(r.monto_recibido), vuelto: Math.round((num(r.monto_recibido) - num(r.monto)) * 100) / 100,
+        ...(r.numero_operacion ? { operacion: r.numero_operacion } : {}),
+      },
+    };
+  };
 
   return {
     tipo: "PostgreSQL",
 
     // Lee lo necesario para trabajar: carta, pedidos (por pagar y en cocina), avisos, últimos comprobantes y reseñas
     async cargar() {
-      const [prod, com, sol, ser, comp, res, mes] = await Promise.all([
+      const [prod, com, sol, ser, comp, res, mes, mov] = await Promise.all([
         pool.query(`
           SELECT p.id, c.nombre AS categoria, p.nombre, p.descripcion, p.precio, p.disponible,
+                 CASE WHEN p.controla_stock THEN (SELECT COALESCE(SUM(m.cantidad), 0)::int FROM movimientos_stock m WHERE m.producto_id = p.id) END AS stock,
                  p.dibujo, p.color_1, p.color_2, p.color_3, pf.version AS foto_version,
                  COALESCE((SELECT json_agg(e.nombre ORDER BY e.nombre) FROM producto_etiquetas pe
                            JOIN etiquetas e ON e.id = pe.etiqueta_id WHERE pe.producto_id = p.id), '[]'::json) AS tags
@@ -176,28 +204,21 @@ async function abrirPostgres(url) {
                  cl.numero_documento, cl.nombre AS cliente_nombre, cl.direccion
           FROM solicitudes s LEFT JOIN clientes cl ON cl.id = s.cliente_id ORDER BY s.creado`),
         pool.query("SELECT serie, ultimo_numero FROM series"),
-        pool.query(`
-          SELECT v.id, v.serie, v.numero, v.tipo_comprobante, v.fecha_emision, v.mesa_id, v.origen, v.codigo_web, v.tipo_entrega, v.cliente_web_id,
-                 v.tipo_documento, v.numero_documento, v.cliente, v.direccion,
-                 mp.nombre AS metodo, pg.monto, pg.monto_recibido, pg.numero_operacion,
-                 COALESCE((SELECT json_agg(json_build_object('id', d.producto_id, 'nombre', d.descripcion,
-                           'precio', d.precio_unitario, 'cant', d.cantidad) ORDER BY d.descripcion)
-                           FROM v_comprobante_detalle d WHERE d.comprobante_id = v.id), '[]'::json) AS items
-          FROM v_comprobantes v
-          LEFT JOIN pagos pg ON pg.comprobante_id = v.id
-          LEFT JOIN metodos_pago mp ON mp.id = pg.metodo_pago_id
-          ORDER BY v.fecha_emision DESC LIMIT 500`),
+        pool.query(SQL_COMPROBANTES + " ORDER BY v.fecha_emision DESC LIMIT 500"),
         pool.query(`
           SELECT r.id, r.comprobante_id, r.estrellas, r.comentario, r.fecha,
                  (SELECT co.mesa_id FROM comandas co WHERE co.comprobante_id = r.comprobante_id LIMIT 1) AS mesa_id
           FROM resenas r ORDER BY r.fecha DESC LIMIT 500`),
         pool.query("SELECT id, estado, estado_desde FROM mesas WHERE estado <> 'libre'"),
+        pool.query(`SELECT m.id, m.producto_id, p.nombre, m.cantidad, m.motivo, m.comprobante_id, m.nota, m.fecha
+                    FROM movimientos_stock m JOIN productos p ON p.id = m.producto_id ORDER BY m.fecha DESC, m.id DESC LIMIT 200`),
       ]);
 
       return {
         ...ESTADO_INICIAL,
         productos: prod.rows.map((r) => ({
           id: r.id, cat: r.categoria, nombre: r.nombre, desc: r.descripcion, precio: num(r.precio), disponible: r.disponible,
+          stock: r.stock === null || r.stock === undefined ? null : Number(r.stock),
           arte: { forma: r.dibujo, c: [r.color_1, r.color_2, r.color_3].filter(Boolean) },
           tags: r.tags || [], foto: urlFoto(r.id, num(r.foto_version) || 0),
         })),
@@ -209,23 +230,9 @@ async function abrirPostgres(url) {
         })),
         solicitudes: sol.rows.map((r) => ({ id: r.id, mesa: String(r.mesa_id), tipo: r.tipo, datos: datosSolicitud(r), creado: iso(r.creado) })),
         correlativos: Object.fromEntries(ser.rows.map((r) => [r.serie.trim(), num(r.ultimo_numero)])),
-        comprobantes: comp.rows.map((r) => {
-          const its = items(r.items);
-          const tot = calcularTotales(its);   // los importes se calculan del detalle (no se guardan)
-          return {
-            id: r.id, tipo: r.tipo_comprobante === "01" ? "factura" : "boleta", serie: r.serie.trim(),
-            numero: String(r.numero).padStart(8, "0"), fecha: iso(r.fecha_emision), mesa: r.mesa_id ? String(r.mesa_id) : null, origen: r.origen,
-            ...(r.codigo_web ? { web: { codigo: r.codigo_web.trim(), tipo: r.tipo_entrega, ...(r.cliente_web_id ? { clienteWebId: num(r.cliente_web_id) } : {}) } } : {}),
-            cliente: r.numero_documento
-              ? { tipoDoc: NOMBRE_DOC[r.tipo_documento], doc: r.numero_documento, nombre: r.cliente, ...(r.direccion ? { direccion: r.direccion } : {}) }
-              : { tipoDoc: "-", doc: "-", nombre: SIN_NOMBRE },
-            items: its, ...tot, letras: montoEnLetras(tot.total),
-            pago: {
-              metodo: r.metodo, recibido: num(r.monto_recibido), vuelto: Math.round((num(r.monto_recibido) - num(r.monto)) * 100) / 100,
-              ...(r.numero_operacion ? { operacion: r.numero_operacion } : {}),
-            },
-          };
-        }),
+        comprobantes: comp.rows.map(mapComprobante),
+        movimientos: mov.rows.map((r) => ({ id: "m" + r.id, productoId: r.producto_id, nombre: r.nombre, cantidad: Number(r.cantidad),
+          motivo: r.motivo, stock: null, compId: r.comprobante_id, nota: r.nota || "", fecha: iso(r.fecha) })),
         mesas: Object.fromEntries(mes.rows.map((r) => [String(r.id), { estado: r.estado, desde: iso(r.estado_desde) }])),
         resenas: res.rows.map((r) => ({
           id: r.id, mesa: r.mesa_id ? String(r.mesa_id) : null, estrellas: num(r.estrellas), comentario: r.comentario, compId: r.comprobante_id, fecha: iso(r.fecha),
@@ -240,6 +247,12 @@ async function abrirPostgres(url) {
         const x = (despues.mesas || {})[m];
         return q("UPDATE mesas SET estado = $2, estado_desde = $3 WHERE id = $1 AND estado IS DISTINCT FROM $2",
           [Number(m), x ? x.estado : "libre", x ? x.desde : new Date().toISOString()]);
+      };
+      // anota en la base los movimientos de stock que hizo esta acción
+      const guardarMovs = async (q) => {
+        for (const m of despues.ultimosMovs || [])
+          await q("INSERT INTO movimientos_stock (producto_id, cantidad, motivo, comprobante_id, nota, fecha) VALUES ($1, $2, $3, $4, $5, $6)",
+            [m.productoId, m.cantidad, m.motivo, m.compId || null, m.nota || null, m.fecha]);
       };
       await transaccion(async (q) => {
         switch (tipo) {
@@ -285,6 +298,16 @@ async function abrirPostgres(url) {
               [c.id, c.pago.metodo, c.total, c.pago.recibido, c.pago.operacion || null]);
             await q("DELETE FROM solicitudes WHERE mesa_id = $1", [mesa]);
             await guardarMesa(q, c.mesa);
+            await guardarMovs(q);
+            break;
+          }
+          case "disponibilidad":
+            await q("UPDATE productos SET disponible = $2 WHERE id = $1", [datos.id, !!datos.disponible]);
+            break;
+          case "stock": {
+            const p = despues.productos.find((x) => x.id === datos.id);
+            await q("UPDATE productos SET controla_stock = $2 WHERE id = $1", [datos.id, !!p && p.stock !== null && p.stock !== undefined]);
+            await guardarMovs(q);
             break;
           }
           case "estadoMesa":
@@ -310,6 +333,7 @@ async function abrirPostgres(url) {
             for (const i of co.items)
               await q("INSERT INTO comanda_items (comanda_id, producto_id, cantidad, precio_unitario) VALUES ($1, $2, $3, $4)",
                 [co.id, i.id, i.cant, i.precio]);
+            await guardarMovs(q);
             break;
           }
           case "calificar": {
@@ -327,6 +351,10 @@ async function abrirPostgres(url) {
             await q("DELETE FROM producto_fotos WHERE producto_id = $1", [datos.id]);
             break;
           case "reiniciar":
+            // el inventario queda con el stock actual (un solo ajuste por producto), sin el historial de ventas borradas
+            await q("DELETE FROM movimientos_stock");
+            for (const pr of despues.productos)
+              if (pr.stock > 0) await q("INSERT INTO movimientos_stock (producto_id, cantidad, motivo, nota) VALUES ($1, $2, 'ajuste', 'stock al reiniciar')", [pr.id, pr.stock]);
             await q("DELETE FROM resenas");
             await q("DELETE FROM solicitudes");
             await q("DELETE FROM comandas");          // borra también comanda_items (CASCADE)
@@ -341,6 +369,35 @@ async function abrirPostgres(url) {
             throw new Error("Acción sin guardar: " + tipo);
         }
       });
+    },
+
+    /* ---------- control de administración ---------- */
+    // comprobantes emitidos entre dos instantes (para reportes y cierre de caja)
+    async ventas(inicio, fin) {
+      const { rows } = await pool.query(SQL_COMPROBANTES + " WHERE v.fecha_emision >= $1 AND v.fecha_emision < $2 ORDER BY v.fecha_emision", [inicio, fin]);
+      return rows.map(mapComprobante);
+    },
+    async registrar(b) {
+      await pool.query("INSERT INTO bitacora (fecha, usuario_id, origen, accion, detalle) VALUES ($1, $2, $3, $4, $5)",
+        [b.fecha || new Date().toISOString(), b.usuarioId || null, b.origen, String(b.accion).slice(0, 20), String(b.detalle).slice(0, 300)]);
+    },
+    async bitacora(inicio, fin, limite = 500) {
+      const { rows } = await pool.query(`
+        SELECT b.id, b.fecha, b.origen, b.accion, b.detalle, u.nombre AS usuario, u.rol
+        FROM bitacora b LEFT JOIN usuarios u ON u.id = b.usuario_id
+        WHERE b.fecha >= $1 AND b.fecha < $2 ORDER BY b.fecha DESC, b.id DESC LIMIT $3`, [inicio, fin, limite]);
+      return rows.map((r) => ({ id: String(r.id), fecha: iso(r.fecha), origen: r.origen, accion: r.accion, detalle: r.detalle, usuario: r.usuario || null, rol: r.rol || null }));
+    },
+    async guardarCierre(c) {
+      const { rows } = await pool.query(
+        "INSERT INTO cierres_caja (dia, usuario_id, efectivo_contado, nota) VALUES ($1, $2, $3, $4) RETURNING id",
+        [c.dia, c.usuarioId, c.contado, c.nota || null]);
+      return num(rows[0].id);
+    },
+    async cierres(limite = 60) {
+      const { rows } = await pool.query("SELECT * FROM v_cierres_caja ORDER BY dia DESC, creado DESC LIMIT $1", [limite]);
+      return rows.map((r) => ({ id: num(r.id), dia: String(r.dia instanceof Date ? r.dia.toISOString() : r.dia).slice(0, 10), usuario: r.usuario,
+        contado: num(r.efectivo_contado), esperado: num(r.efectivo_esperado), nota: r.nota || "", creado: iso(r.creado) }));
     },
 
     /* ---------- usuarios del personal ---------- */
@@ -425,6 +482,10 @@ function abrirArchivo() {
   let cuentas;
   try { cuentas = { usuarios: [], clientesWeb: [], ...JSON.parse(fs.readFileSync(archivoCuentas, "utf8")) }; } catch (e) { cuentas = { usuarios: [], clientesWeb: [] }; }
   const escribirCuentas = () => fs.writeFileSync(archivoCuentas, JSON.stringify(cuentas, null, 1));
+  const archivoControl = path.join(DIR, "control.json");
+  let control;
+  try { control = { bitacora: [], cierres: [], ...JSON.parse(fs.readFileSync(archivoControl, "utf8")) }; } catch (e) { control = { bitacora: [], cierres: [] }; }
+  const escribirControl = () => fs.writeFileSync(archivoControl, JSON.stringify(control));
   const ruta = (id) => path.join(carpetaFotos, id.replace(/[^\w-]/g, "_"));
   return {
     tipo: "archivo server/datos.json (sin base de datos)",
@@ -459,6 +520,32 @@ function abrirArchivo() {
       return u.id;
     },
     async cargarClientesWeb() { return cuentas.clientesWeb; },
+    // control de administración (archivo server/control.json)
+    async ventas(inicio, fin) { return (ultimo.comprobantes || []).filter((c) => c.fecha >= inicio && c.fecha < fin).sort((a, b) => (a.fecha < b.fecha ? -1 : 1)); },
+    async registrar(b) {
+      control.bitacora.unshift({ id: String(Date.now()) + Math.random().toString(36).slice(2, 6), fecha: b.fecha || new Date().toISOString(),
+        usuarioId: b.usuarioId || null, origen: b.origen, accion: b.accion, detalle: String(b.detalle).slice(0, 300) });
+      control.bitacora = control.bitacora.slice(0, 3000);
+      escribirControl();
+    },
+    async bitacora(inicio, fin, limite = 500) {
+      const nombre = (id) => cuentas.usuarios.find((u) => u.id === id) || {};
+      return control.bitacora.filter((b) => b.fecha >= inicio && b.fecha < fin).slice(0, limite)
+        .map((b) => ({ ...b, usuario: b.usuarioId ? nombre(b.usuarioId).nombre : null, rol: b.usuarioId ? nombre(b.usuarioId).rol : null }));
+    },
+    async guardarCierre(c) {
+      const id = Math.max(0, ...control.cierres.map((x) => x.id)) + 1;
+      control.cierres.unshift({ id, ...c, creado: new Date().toISOString() });
+      escribirControl();
+      return id;
+    },
+    async cierres(limite = 60) {
+      const efectivo = (dia) => (ultimo.comprobantes || []).filter((c) => c.pago && c.pago.metodo === "Efectivo" &&
+        new Date(c.fecha).toLocaleDateString("en-CA", { timeZone: "America/Lima" }) === dia).reduce((s, c) => s + c.total, 0);
+      const nombre = (id) => (cuentas.usuarios.find((u) => u.id === id) || {}).nombre || "";
+      return control.cierres.slice(0, limite).map((c) => ({ id: c.id, dia: c.dia, usuario: nombre(c.usuarioId), contado: c.contado,
+        esperado: Math.round(efectivo(c.dia) * 100) / 100, nota: c.nota || "", creado: c.creado }));
+    },
     async guardarClienteWeb(c) {
       const ex = cuentas.clientesWeb.find((x) => x.telefono === c.telefono);
       if (ex) Object.assign(ex, c, { id: ex.id, pinHash: ex.pinHash });

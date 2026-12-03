@@ -14,6 +14,7 @@ export const ESTADO_INICIAL = {
   correlativos: { B001: 0, F001: 0 },
   resenas: [],       // {id, mesa, estrellas, comentario, compId, fecha}
   mesas: {},         // {"3": {estado: "ocupada", desde}}; si una mesa no está, está libre
+  movimientos: [],   // inventario: {id, productoId, nombre, cantidad (+/-), motivo, stock, compId, fecha} (últimos 200)
 };
 
 /* Regla del restobar: COCINA SOLO PREPARA LO QUE YA ESTÁ PAGADO.
@@ -37,12 +38,47 @@ const conMesa = (e, m, estado) => ({ ...(e.mesas || {}), [m]: { estado, desde: a
 
 export const ESTADOS_VALIDOS = ["nuevo", "preparando", "listo", "en_camino", "entregado"];
 
+/* CONTROL DE STOCK
+   p.stock = null  -> el producto no lleva control (se vende sin límite)
+   p.stock = número -> unidades en almacén. Se DESCUENTA AL COBRAR (primero se paga).
+   Los pedidos registrados y aún no pagados RESERVAN unidades: no se puede pedir más de lo que queda libre.
+   Con stock 0 el producto sale de la carta solo y vuelve cuando se repone. */
+export const conStock = (p) => p && p.stock !== null && p.stock !== undefined;
+export const enVenta = (p) => !!(p && p.disponible && (!conStock(p) || p.stock > 0));
+export const STOCK_BAJO = 5;
+const reservado = (e, id) => e.comandas.filter(porPagar).reduce((s, c) => s + c.items.filter((i) => i.id === id).reduce((a, i) => a + i.cant, 0), 0);
+const sumarPorProducto = (items) => items.reduce((m, i) => ({ ...m, [i.id]: (m[i.id] || 0) + i.cant }), {});
+
+// ¿Alcanza el stock? libres = stock - lo reservado por pedidos sin pagar (excepto al cobrar esos mismos pedidos)
+function verificarStock(e, items, { yaReservados = false } = {}) {
+  for (const [id, cant] of Object.entries(sumarPorProducto(items))) {
+    const p = e.productos.find((x) => x.id === id);
+    if (!conStock(p)) continue;
+    const libres = p.stock - (yaReservados ? 0 : reservado(e, id));
+    if (cant > libres)
+      throw new Error(libres > 0 ? `Solo quedan ${libres} de "${p.nombre}".` : `"${p.nombre}" se agotó.`);
+  }
+}
+
+// Descuenta del stock lo vendido y anota cada movimiento
+function descontarStock(e, items, compId) {
+  const cuanto = sumarPorProducto(items);
+  const movs = [];
+  const productos = e.productos.map((p) => {
+    if (!conStock(p) || !cuanto[p.id]) return p;
+    const stock = p.stock - cuanto[p.id];
+    movs.push({ id: uid(), productoId: p.id, nombre: p.nombre, cantidad: -cuanto[p.id], motivo: "venta", stock, compId, fecha: ahora() });
+    return { ...p, stock };
+  });
+  return { productos, movimientos: [...movs, ...(e.movimientos || [])].slice(0, 200), ultimosMovs: movs };
+}
+
 // Nombre y precio se toman de la carta (nunca del celular) para que nadie cambie precios
 function limpiarItems(e, items) {
   if (!Array.isArray(items) || !items.length) throw new Error("Pedido vacío");
   return items.map((i) => {
     const p = e.productos.find((x) => x.id === i.id);
-    if (!p || !p.disponible) throw new Error(`"${(p && p.nombre) || i.nombre || i.id}" ya no está disponible.`);
+    if (!enVenta(p)) throw new Error(`"${(p && p.nombre) || i.nombre || i.id}" ya no está disponible.`);
     const cant = Math.floor(Number(i.cant));
     if (!(cant > 0 && cant <= 50)) throw new Error("Cantidad inválida.");
     return { id: p.id, nombre: p.nombre, precio: p.precio, cant };
@@ -86,6 +122,7 @@ export function aplicar(e, { tipo, datos = {} }) {
       const { mesa, items, nota, origen } = datos;
       if (!mesa) throw new Error("Falta la mesa.");
       const limpios = limpiarItems(e, items);
+      verificarStock(e, limpios);   // reserva: no se puede pedir más de lo que queda
       const comanda = {
         id: uid(), mesa, items: limpios, nota: String(nota || "").slice(0, 200),
         origen: origen === "mozo" ? "mozo" : "qr", estado: "nuevo", creado: ahora(),
@@ -119,10 +156,12 @@ export function aplicar(e, { tipo, datos = {} }) {
       const { mesa, datosCliente, origen } = datos;
       const items = consolidar(porPagarDe(e, mesa));
       if (!items.length) throw new Error("La mesa no tiene pedidos pendientes de pago.");
+      verificarStock(e, items, { yaReservados: true });
       const { comp, correlativos } = crearComprobante(e, { items, datosCliente, pago: datos.pago, origen, mesa });
       return {
         estado: {
           ...e,
+          ...descontarStock(e, items, comp.id),   // al cobrar sale del almacén
           correlativos,
           comprobantes: [comp, ...e.comprobantes],
           // las comandas pagadas pasan a cocina (el cronómetro de cocina empieza al pagar)
@@ -153,6 +192,7 @@ export function aplicar(e, { tipo, datos = {} }) {
           throw new Error(`El pedido mínimo para delivery es ${soles(PEDIDO_MINIMO_DELIVERY)}.`);
       }
       if (!METODOS_ONLINE.includes(pago.metodo)) throw new Error("Elige cómo pagar: " + METODOS_ONLINE.join(", ") + ".");
+      verificarStock(e, limpios);
       const web = { codigo: codigoPedido(e), tipo, nombre, telefono, direccion, distrito, referencia,
         ...(datos.clienteWebId ? { clienteWebId: datos.clienteWebId } : {}) };
       const { comp, correlativos } = crearComprobante(e, { items: limpios, datosCliente, pago, origen: "web", web });
@@ -161,7 +201,7 @@ export function aplicar(e, { tipo, datos = {} }) {
         origen: "web", estado: "nuevo", creado: comp.fecha, comprobanteId: comp.id, pagadoEn: comp.fecha,
       };
       return {
-        estado: { ...e, correlativos, comprobantes: [comp, ...e.comprobantes], comandas: [...e.comandas, comanda] },
+        estado: { ...e, ...descontarStock(e, limpios, comp.id), correlativos, comprobantes: [comp, ...e.comprobantes], comandas: [...e.comandas, comanda] },
         resultado: { codigo: web.codigo, comprobante: comp, comanda },
       };
     }
@@ -176,8 +216,46 @@ export function aplicar(e, { tipo, datos = {} }) {
       // crea o edita un producto de la carta
       const p = limpiarProducto(datos.producto);
       const existe = e.productos.some((x) => x.id === p.id);
-      const productos = existe ? e.productos.map((x) => (x.id === p.id ? { ...x, ...p, foto: x.foto } : x)) : [...e.productos, p];
+      const productos = existe ? e.productos.map((x) => (x.id === p.id ? { ...x, ...p, foto: x.foto } : x)) : [...e.productos, { ...p, stock: null }];
       return { estado: { ...e, productos }, resultado: p };
+    }
+    case "disponibilidad": {
+      // Cocina o Administración: el plato se puede pedir o está agotado hoy (no cambia precio ni nada más)
+      const p = e.productos.find((x) => x.id === datos.id);
+      if (!p) throw new Error("Ese producto no existe.");
+      const disponible = !!datos.disponible;
+      return { estado: { ...e, productos: e.productos.map((x) => (x.id === p.id ? { ...x, disponible } : x)) }, resultado: { id: p.id, disponible } };
+    }
+    case "stock": {
+      // Administración: ingreso de mercadería (+), merma (-), fijar el conteo, o dejar de controlar
+      const { id, modo } = datos;
+      const p = e.productos.find((x) => x.id === id);
+      if (!p) throw new Error("Ese producto no existe.");
+      const n = Math.floor(Number(datos.cantidad));
+      const actual = conStock(p) ? p.stock : 0;
+      let nuevo, motivo;
+      if (modo === "sinControl") { nuevo = null; motivo = "ajuste"; }
+      else {
+        if (!(n >= 0 && n <= 100000) || (modo !== "fijar" && n === 0)) throw new Error("Escribe una cantidad válida.");
+        if (modo === "ingreso") { nuevo = actual + n; motivo = "ingreso"; }
+        else if (modo === "merma") {
+          if (n > actual) throw new Error(`Solo hay ${actual} de "${p.nombre}".`);
+          nuevo = actual - n; motivo = "merma";
+        } else if (modo === "fijar") { nuevo = n; motivo = "ajuste"; }
+        else throw new Error("Movimiento de stock inválido.");
+      }
+      const delta = (nuevo === null ? 0 : nuevo) - actual;
+      const movs = delta ? [{ id: uid(), productoId: p.id, nombre: p.nombre, cantidad: delta, motivo, stock: nuevo, compId: null, fecha: ahora(),
+        nota: String(datos.nota || "").slice(0, 100) }] : [];
+      return {
+        estado: {
+          ...e,
+          productos: e.productos.map((x) => (x.id === id ? { ...x, stock: nuevo } : x)),
+          movimientos: [...movs, ...(e.movimientos || [])].slice(0, 200),
+          ultimosMovs: movs,
+        },
+        resultado: { id, stock: nuevo, delta },
+      };
     }
     case "eliminarProducto":
       return { estado: { ...e, productos: e.productos.filter((x) => x.id !== datos.id) } };
@@ -234,7 +312,7 @@ export function limpiarProducto(p = {}) {
 export function vistaPublica(e, mesa) {
   return {
     ...ESTADO_INICIAL,
-    productos: e.productos.filter((p) => p.disponible),
+    productos: e.productos.filter(enVenta),
     comandas: mesa ? e.comandas.filter((c) => c.mesa === mesa) : [],
     solicitudes: mesa ? e.solicitudes.filter((s) => s.mesa === mesa) : [],
   };
@@ -259,6 +337,8 @@ export const PERMISOS = {
   cambiarEstado: ["admin", "cocina", "mozo", "delivery"],
   solicitar: ["admin", "mozo", "caja"],
   atender: ["admin", "mozo", "caja"],
+  stock: ["admin"],
+  disponibilidad: ["admin", "cocina"],
   estadoMesa: ["admin", "mozo", "caja"],
   emitir: ["admin", "caja"],
   pedidoWeb: ["admin", "caja"],

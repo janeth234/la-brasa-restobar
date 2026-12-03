@@ -1,6 +1,6 @@
 # Base de datos — La Brasa Restobar (PostgreSQL / Supabase, 3FN)
 
-**24 tablas** en Tercera Forma Normal, **6 vistas** que calculan los importes, y seguridad para Supabase (RLS activo y sin acceso público por la API).
+**27 tablas** en Tercera Forma Normal, **6 vistas** que calculan los importes, y seguridad para Supabase (RLS activo y sin acceso público por la API).
 
 | Archivo | Para qué |
 |---|---|
@@ -214,6 +214,10 @@ erDiagram
 
 **Pedidos por internet:** un `pedidos_web` guarda los datos de entrega (dependen del pedido, no del cliente que factura) y se cocina como una `comanda` sin mesa. El pedido se paga al hacerlo, así que nace con su `comprobante_id` y entra directo a cocina. Estados: nuevo → preparando → listo → **en_camino** (solo delivery) → entregado.
 
+**Control de Administración:** la `bitacora` guarda cada acción con su usuario (el nombre y el área salen de `usuarios`, no se copian). En `cierres_caja` solo se guarda lo que se **contó**; lo **esperado** se calcula sumando los pagos en efectivo de ese día, así que nunca se contradice con las ventas (3FN).
+
+**Control de stock:** `productos.controla_stock` indica si el producto lleva inventario. El stock actual **no se guarda**: se calcula sumando `movimientos_stock` (vista `v_stock`), así nunca se contradice con su historial (3FN). Una venta siempre apunta a su comprobante (CHECK).
+
 **Estado de las mesas:** cuando llega un pedido la mesa pasa a `ocupada`; al cobrar toda la cuenta, a `cancelada` (en Perú, *cancelar* = pagar). Cuando el comensal se retira, el mozo la marca `libre`. La app no deja liberar una mesa con algo por cobrar o con pedidos aún en cocina. El estado depende solo de la mesa, por eso es una columna de `mesas` con su catálogo `estados_mesa` (3FN).
 
 **Acceso por área:** cada `usuario` del personal tiene un `rol` (catálogo `roles`); la app decide qué pantallas y acciones le permite. Las claves se guardan como `clave_hash` (scrypt con sal), nunca en texto.
@@ -232,6 +236,9 @@ erDiagram
 | `tipos_comprobante` | `codigo` | Catálogo 01 SUNAT: Factura (01), Boleta (03) | — |
 | `metodos_pago` | `id` | Efectivo, Tarjeta, Yape, Plin | — |
 | `estados_comanda` | `codigo` | nuevo → preparando → listo → entregado | — |
+| `bitacora` | `id` | Quién hizo qué y cuándo (acción y detalle) | `usuario_id` (NULL si fue un cliente o el sistema) |
+| `cierres_caja` | `id` | Arqueo: día, quién cerró, efectivo contado, nota (lo esperado se calcula en `v_cierres_caja`) | `usuario_id` |
+| `movimientos_stock` | `id` | Entradas y salidas de inventario (ingreso, venta, merma, ajuste). El stock = suma de movimientos | `producto_id`, `comprobante_id` |
 | `estados_mesa` | `codigo` | Libre, Ocupada, Cuenta cancelada (pagó, por liberar), Reservada | — |
 | `mesas` | `id` | Número de mesa, su **estado actual** y desde cuándo | `estado` |
 | `categorias` | `id` | Hamburguesas, Salchipapas, … | — |
@@ -319,7 +326,7 @@ correlativos(serie, ultimo)
 |---|---|
 | `v_comprobante_detalle` | Productos de cada comprobante: descripción, precio unitario, cantidad e importe |
 | `v_comprobantes` | Comprobante completo: número `B001-00000001`, tipo, mesa, cliente, op. gravada, IGV y total |
-| `v_cierre_caja` | Ventas por día (hora de Lima) y método de pago |
+| `v_cierre_caja` | Ventas por día (hora de Perú) y método de pago |
 | `v_carta` | Carta activa con categoría, foto (sí/no) y etiquetas |
 | `v_cocina` | Pantalla de cocina: comandas pagadas y no entregadas, minutos desde el pago y productos |
 | `v_pedidos_web` | Pedidos por internet con contacto, distrito, estado y total |
@@ -344,7 +351,7 @@ SELECT ROUND(AVG(estrellas), 1) AS promedio, COUNT(*) AS resenas FROM resenas;
 ---
 
 ## 6. Seguridad (Supabase)
-- **RLS activo** en las 24 tablas, sin políticas: la API pública de Supabase no puede leer ni escribir nada.
+- **RLS activo** en las 27 tablas, sin políticas: la API pública de Supabase no puede leer ni escribir nada.
 - Se revocan los permisos de `anon` y `authenticated` en tablas y vistas; las vistas usan `security_invoker`.
 - La app se conecta como dueña de las tablas (cadena *Session pooler*), así que no la afecta RLS.
 - Claves del personal y PIN de clientes: solo el hash scrypt con sal (`scrypt$sal$hash`); ni la base ni el código guardan la clave en texto.

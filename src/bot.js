@@ -66,7 +66,7 @@ const estadoDe = (c) => (c.comprobanteId ? ESTADOS[c.estado] || c.estado : "pend
 
 export function responderBot(texto, { productos, mesa, abiertas = [], carrito = [] }) {
   const t = normalizar(texto);
-  const disponibles = productos.filter((p) => p.disponible);
+  const disponibles = productos.filter((p) => p.disponible && p.stock !== 0);
   const tiene = (re) => re.test(t);
 
   if (!t) return { texto: "Escríbeme qué necesitas." };
@@ -131,8 +131,8 @@ export function responderBot(texto, { productos, mesa, abiertas = [], carrito = 
     if (preguntaPrecio || preguntaHay) {
       const enc = buscarProductos(t, productos);
       if (enc.length) {
-        const agotados = enc.filter((p) => !p.disponible);
-        const ok = enc.filter((p) => p.disponible);
+        const agotados = enc.filter((p) => !(p.disponible && p.stock !== 0));
+        const ok = enc.filter((p) => p.disponible && p.stock !== 0);
         let txt = ok.length ? ok.map((p) => `${p.nombre}: ${soles(p.precio)}`).join("\n") : "";
         if (agotados.length) txt += (txt ? "\n" : "") + `Hoy no tenemos: ${agotados.map((p) => p.nombre).join(", ")}.`;
         return { texto: txt, platos: ok.slice(0, 6) };

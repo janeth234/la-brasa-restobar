@@ -3,6 +3,8 @@ import { EMISOR } from "../data.js";
 import { soles } from "../utils.js";
 import { responderBot, SUGERENCIAS_BOT } from "../bot.js";
 import Plato from "./Plato.jsx";
+import { enVenta } from "../logica.js";
+import IconoAsistente from "./IconoAsistente.jsx";
 
 /* Ventana de chat del bot.
    - Pedidos, cuenta, estado, precios y datos del local: reglas de src/bot.js (exactas).
@@ -28,13 +30,13 @@ export default function Bot({ productos, mesa, abiertas, carrito, ia, modeloIA, 
     if (!r.ok) throw new Error("IA no disponible");
     const j = await r.json();
     const pedido = (j.agregar || [])
-      .map((x) => ({ producto: productos.find((p) => p.id === x.id && p.disponible), cant: x.cant }))
+      .map((x) => ({ producto: productos.find((p) => p.id === x.id && enVenta(p)), cant: x.cant }))
       .filter((x) => x.producto);
     const acciones = [];
     if (j.accion === "mozo") acciones.push({ tipo: "mozo", label: "Sí, llamar al mozo" });
     if (j.accion === "cuenta") acciones.push({ tipo: "ir", tab: "cuenta", label: "Ir a pagar" });
     if (j.accion === "pedidos") acciones.push({ tipo: "ir", tab: "pedidos", label: "Ver mis pedidos" });
-    const platos = (j.mostrar || []).map((id) => productos.find((p) => p.id === id && p.disponible)).filter(Boolean);
+    const platos = (j.mostrar || []).map((id) => productos.find((p) => p.id === id && enVenta(p))).filter(Boolean);
     return { texto: j.texto, pedido: pedido.length ? pedido : undefined, platos: platos.length ? platos : undefined, acciones };
   }
 
@@ -77,7 +79,7 @@ export default function Bot({ productos, mesa, abiertas, carrito, ia, modeloIA, 
       <div className="hoja chat" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Chat con el asistente">
         <div className="chat-cab">
           <div className="bot-id">
-            <span className="bot-avatar" aria-hidden="true">LB</span>
+            <IconoAsistente />
             <span><b>Asistente</b><small>{ia ? `IA con Ollama${modeloIA ? ` · ${modeloIA}` : ""}` : "Responde al instante"}</small></span>
           </div>
           <button className="btn chico" onClick={onCerrar}>Cerrar</button>

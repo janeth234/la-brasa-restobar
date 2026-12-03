@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { aplicar, ESTADO_INICIAL, vistaPedidoWeb, vistaPersonal, historialClienteWeb } from "./logica.js";
 import { PRODUCTOS_INICIALES, ROLES } from "./data.js";
+import { resumenVentas, lineaComprobante, describirAccion, ACCIONES_BITACORA, rangoDias, diaPeru } from "./reportes.js";
 
 /* Conexión con los datos del restobar.
    - MODO SERVIDOR (web publicada o npm start): los datos viven en la base de datos del servidor
@@ -26,6 +27,7 @@ export function usePOS({ rol, mesa }) {
   const [info, setInfo] = useState(null);
   const modoRef = useRef("cargando");
   const estadoRef = useRef(estado);
+  const usuarioRef = useRef(null);   // quién hace cada acción (bitácora del modo demo)
   estadoRef.current = estado;
   const token = sesion && sesion.token;
 
@@ -86,7 +88,15 @@ export function usePOS({ rol, mesa }) {
       if (j.estado) setEstado(j.estado);
       return j.resultado;
     }
-    const { estado: nuevo, resultado } = aplicar(estadoRef.current, { tipo, datos });
+    const antes = estadoRef.current;
+    const { estado: nuevo, resultado } = aplicar(antes, { tipo, datos });
+    // modo demo: la bitácora también se guarda en este navegador
+    const u = usuarioRef.current;
+    const bit = leer("pos_demo_bitacora", []);
+    bit.unshift({ id: String(Date.now()) + Math.random().toString(36).slice(2, 6), fecha: new Date().toISOString(),
+      origen: u ? "personal" : "cliente", usuario: u ? u.nombre : null, rol: u ? u.rol : null,
+      accion: ACCIONES_BITACORA[tipo] || tipo, detalle: describirAccion({ tipo, datos }, antes, resultado, nuevo) });
+    escribir("pos_demo_bitacora", bit.slice(0, 1000));
     estadoRef.current = nuevo;
     setEstado(nuevo);
     escribir(CLAVE_LOCAL, nuevo);
@@ -131,10 +141,47 @@ export function usePOS({ rol, mesa }) {
   const salir = () => { guardarSesion(null); setEstado(modoRef.current === "local" ? leerLocal() : ESTADO_INICIAL); };
 
   const usuario = sesion && sesion.usuario;
+  usuarioRef.current = rol === "personal" ? usuario : null;
   const necesitaIngreso = rol === "personal" && modo !== "cargando" &&
     (!usuario || (modo === "servidor" && !token) || (modo === "local" && !usuario.demo));
 
   /* ---------- administración de usuarios (solo Administración, con servidor) ---------- */
+  /* ---------- control de Administración: ventas, bitácora y cierre de caja ---------- */
+  const pedirAdmin = async (ruta, opciones) => {
+    const r = await fetch(ruta, { headers: cabeceras(), ...(opciones || {}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "No se pudo cargar.");
+    return j;
+  };
+  const enRango = (desde, hasta) => {
+    const { inicio, fin } = rangoDias(desde, hasta);
+    return (x) => x.fecha >= inicio && x.fecha < fin;
+  };
+  const reporte = async (desde, hasta) => {
+    if (modoRef.current === "servidor") return pedirAdmin(`/api/reporte?desde=${desde}&hasta=${hasta}`);
+    const comps = estadoRef.current.comprobantes.filter(enRango(desde, hasta)).sort((a, b) => (a.fecha < b.fecha ? -1 : 1));
+    return { desde, hasta, resumen: resumenVentas(comps), comprobantes: comps.map(lineaComprobante) };
+  };
+  const bitacora = async (desde, hasta) => {
+    if (modoRef.current === "servidor") return pedirAdmin(`/api/bitacora?desde=${desde}&hasta=${hasta}`);
+    return { desde, hasta, registros: leer("pos_demo_bitacora", []).filter(enRango(desde, hasta)) };
+  };
+  const cierresDemo = () => leer("pos_demo_cierres", []).map((c) => ({
+    ...c, esperado: Math.round(estadoRef.current.comprobantes.filter((x) => x.pago && x.pago.metodo === "Efectivo" && diaPeru(x.fecha) === c.dia)
+      .reduce((s, x) => s + x.total, 0) * 100) / 100,
+  }));
+  const cierres = async () => (modoRef.current === "servidor" ? pedirAdmin("/api/cierres") : { cierres: cierresDemo() });
+  const guardarCierre = async (datos) => {
+    if (modoRef.current === "servidor")
+      return pedirAdmin("/api/cierres", { method: "POST", headers: { ...cabeceras(), "Content-Type": "application/json" }, body: JSON.stringify(datos) });
+    const contado = Math.round(Number(datos.contado) * 100) / 100;
+    if (!(contado >= 0)) throw new Error("Escribe el efectivo contado.");
+    const lista = leer("pos_demo_cierres", []);
+    lista.unshift({ id: Date.now(), dia: datos.dia, contado, nota: datos.nota || "", usuario: (usuarioRef.current || {}).nombre || "", creado: new Date().toISOString() });
+    escribir("pos_demo_cierres", lista);
+    return { cierres: cierresDemo() };
+  };
+
   const listarUsuarios = async () => {
     if (modoRef.current !== "servidor") return Object.entries(ROLES).map(([k, v], i) => ({ id: i + 1, usuario: k, nombre: v.nombre, rol: k, activo: true }));
     const r = await fetch("/api/usuarios", { headers: cabeceras() });
@@ -220,14 +267,16 @@ export function usePOS({ rol, mesa }) {
     botIA: !!(info && info.bot === "ollama"), modeloIA: info && info.modelo,
     pedidosDe: (m) => estado.comandas.filter((c) => c.mesa === m),                 // por pagar y en cocina
     porPagarDe: (m) => estado.comandas.filter((c) => c.mesa === m && !c.comprobanteId),
-    enviarACocina: (m, items, nota, origen) => enSegundoPlano("enviarACocina", { mesa: m, items, nota, origen }),
+    enviarACocina: (m, items, nota, origen) => accion("enviarACocina", { mesa: m, items, nota, origen }),   // lanza error si no hay stock
     cambiarEstado: (id, est) => enSegundoPlano("cambiarEstado", { id, estado: est }),
     solicitar: (m, tipo, datos) => enSegundoPlano("solicitar", { mesa: m, tipo, datos }),
     atender: (id) => enSegundoPlano("atender", { id }),
     estadoMesa: (m, est) => accion("estadoMesa", { mesa: m, estado: est }),   // lanza error si no se puede
     calificar: (m, estrellas, comentario, compId) => enSegundoPlano("calificar", { mesa: m, estrellas, comentario, compId }),
     reiniciar: () => enSegundoPlano("reiniciar"),
-    emitir: (datos) => accion("emitir", datos),                        // devuelve el comprobante
+    emitir: (datos) => accion("emitir", datos),
+    disponibilidad: (id, disponible) => accion("disponibilidad", { id, disponible }),
+    stock: (id, modo, cantidad, nota) => accion("stock", { id, modo, cantidad, nota }),                        // devuelve el comprobante
     pedidoWeb, ingresarCliente, cuentaCliente,
     // Seguimiento de un pedido por internet; null si ya se entregó o no existe
     seguirPedido: async (codigo) => {
@@ -241,6 +290,6 @@ export function usePOS({ rol, mesa }) {
     },
     guardarProducto: (producto) => accion("guardarProducto", { producto }),
     eliminarProducto: (id) => accion("eliminarProducto", { id }),
-    subirFoto, quitarFoto, listarUsuarios, guardarUsuario,
+    subirFoto, quitarFoto, listarUsuarios, guardarUsuario, reporte, bitacora, cierres, guardarCierre,
   };
 }

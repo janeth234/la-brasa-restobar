@@ -7,13 +7,13 @@ export const EMISOR = {
   nombreComercial: "La Brasa Restobar",
   siglas: "LB",
   logo: "",        // opcional: tu propio logo, por ejemplo "logo.png" (el archivo va en la carpeta public/). Vacío = logo La Brasa
-  direccion: "Av. La Marina 1234, San Miguel - Lima",
-  telefono: "(01) 555-1234",
+  direccion: "Calle Mercaderes 345, Cercado - Arequipa",
+  telefono: "(054) 555-123",
 };
 // Información que responde el bot (cámbiala por la real)
 export const NEGOCIO = {
   horario: "De lunes a jueves de 12:00 m. a 11:00 p. m., y de viernes a domingo de 12:00 m. a 1:00 a. m.",
-  delivery: "Sí, hacemos delivery en San Miguel, Magdalena del Mar y Pueblo Libre (pedido mínimo S/ 30). Pide y paga en nuestra página: sección \"Pide por internet\". También por WhatsApp al 987 654 321.",
+  delivery: "Sí, hacemos delivery en el Cercado de Arequipa, Yanahuara, Cayma y José Luis Bustamante y Rivero (pedido mínimo S/ 30). Pide y paga en nuestra página: sección \"Pide por internet\". También por WhatsApp al 987 654 321.",
   whatsapp: "987 654 321",
   redes: "Instagram y Facebook: @labrasarestobar",
   wifi: "Red: LaBrasa-Clientes · Clave: brasa2026",
@@ -21,7 +21,7 @@ export const NEGOCIO = {
 };
 // ACCESOS POR ÁREA: cada usuario del personal tiene un rol y solo ve sus pantallas
 export const ROLES = {
-  admin:    { nombre: "Administración", vistas: ["mozo", "cocina", "caja", "delivery", "comprobantes", "productos", "qr", "usuarios"] },
+  admin:    { nombre: "Administración", vistas: ["panel", "mozo", "cocina", "caja", "delivery", "comprobantes", "productos", "qr", "usuarios"] },
   caja:     { nombre: "Caja",           vistas: ["caja", "comprobantes"] },
   cocina:   { nombre: "Cocina",         vistas: ["cocina"] },
   mozo:     { nombre: "Mozo",           vistas: ["mozo"] },
@@ -29,7 +29,7 @@ export const ROLES = {
 };
 
 // Pedidos por internet
-export const DISTRITOS_REPARTO = ["San Miguel", "Magdalena del Mar", "Pueblo Libre"];
+export const DISTRITOS_REPARTO = ["Cercado de Arequipa", "Yanahuara", "Cayma", "José Luis Bustamante y Rivero"];
 export const PEDIDO_MINIMO_DELIVERY = 30;   // soles
 export const IGV = 0.18;         // tasa IGV (los precios del menú ya incluyen IGV)
 export const LIMITE_DNI = 700;   // boletas mayores a S/ 700 exigen DNI del cliente

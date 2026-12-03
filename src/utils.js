@@ -113,7 +113,7 @@ export function recomendar(texto, productos) {
   const t = normalizar(texto);
   const buscados = CLAVES.filter(([re]) => re.test(t)).flatMap(([, tags]) => tags);
   if (!buscados.length) return { texto: "No te entendí del todo. ¿Quieres hamburguesa, salchipapa, alitas, parrilla o algo para tomar?", platos: [] };
-  const puntaje = productos.filter((p) => p.disponible).map((p) => [p, (p.tags || []).filter((tg) => buscados.includes(tg)).length + Math.random() * 0.5])
+  const puntaje = productos.filter((p) => p.disponible && p.stock !== 0).map((p) => [p, (p.tags || []).filter((tg) => buscados.includes(tg)).length + Math.random() * 0.5])
     .filter(([, n]) => n >= 1)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3)

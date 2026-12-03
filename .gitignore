@@ -4,3 +4,4 @@ server/datos.json
 server/cuentas.json
 server/fotos
 .env
+server/control.json

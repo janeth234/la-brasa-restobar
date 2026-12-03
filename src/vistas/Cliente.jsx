@@ -6,6 +6,8 @@ import Logo from "../components/Logo.jsx";
 import FormComprobante, { DATOS_VACIOS } from "../components/FormComprobante.jsx";
 import ModalTicket from "../components/Ticket.jsx";
 import Bot from "../components/Bot.jsx";
+import { enVenta, conStock, STOCK_BAJO } from "../logica.js";
+import IconoAsistente from "../components/IconoAsistente.jsx";
 
 // Seguimiento: primero se paga; recién entonces cocina lo prepara
 const PASOS = [["pago", "Pagado"], ["nuevo", "En cocina"], ["preparando", "Preparando"], ["listo", "Listo"]];
@@ -13,7 +15,7 @@ const PASOS = [["pago", "Pagado"], ["nuevo", "En cocina"], ["preparando", "Prepa
 /* Lo que ve el cliente al escanear el QR de su mesa */
 export default function VistaCliente({ mesa, pos, onSalir }) {
   const [tab, setTab] = useState("carta");
-  const productos = pos.productos.filter((p) => p.disponible);
+  const productos = pos.productos.filter(enVenta);
   const categorias = categoriasDe(productos);
   const [catElegida, setCat] = useState(null);
   const cat = categorias.includes(catElegida) ? catElegida : categorias[0];
@@ -43,8 +45,13 @@ export default function VistaCliente({ mesa, pos, onSalir }) {
   const cambiarCant = (id, d) =>
     setCarrito((c) => c.map((i) => (i.id === id ? { ...i, cant: i.cant + d } : i)).filter((i) => i.cant > 0));
 
-  const pedir = () => {
-    pos.enviarACocina(mesa, carrito, nota.trim(), "qr");
+  const pedir = async () => {
+    try {
+      await pos.enviarACocina(mesa, carrito, nota.trim(), "qr");
+    } catch (e) {
+      avisar(e.message);   // por ejemplo: "Solo quedan 2 de …" (el carrito se mantiene para corregirlo)
+      return;
+    }
     setCarrito([]); setNota(""); setVerCarrito(false); setComp(null); setTab("cuenta");
     avisar("Pedido registrado: págalo para que cocina lo prepare");
   };
@@ -89,6 +96,7 @@ export default function VistaCliente({ mesa, pos, onSalir }) {
                     <b>{p.nombre}</b>
                     <small>{p.desc}</small>
                     <em>{soles(p.precio)}</em>
+                    {conStock(p) && p.stock <= STOCK_BAJO && <span className="quedan">¡Quedan {p.stock}!</span>}
                   </span>
                 </button>
                 <button className="mas" onClick={() => agregar(p)} aria-label={`Agregar ${p.nombre}`}>+</button>
@@ -145,7 +153,7 @@ export default function VistaCliente({ mesa, pos, onSalir }) {
 
       {!asistente && !verCarrito && !detalle && tab !== "cuenta" && (
         <button className={"bot-flotante" + (cantCarrito > 0 ? " sube" : "")} onClick={() => setAsistente(true)} aria-label="Abrir el asistente">
-          <span className="bot-avatar" aria-hidden="true">LB</span><span>¿Te ayudo?</span>
+          <IconoAsistente /><span>¿Te ayudo?</span>
         </button>
       )}
       {asistente && (

@@ -109,6 +109,9 @@ CREATE TABLE IF NOT EXISTS productos (
   orden        SERIAL
 );
 
+-- Control de stock: si es TRUE, el stock actual = suma de sus movimientos (ver v_stock)
+ALTER TABLE productos ADD COLUMN IF NOT EXISTS controla_stock BOOLEAN NOT NULL DEFAULT FALSE;
+
 -- Foto real del producto (relación 1 a 1; separada para no cargar la imagen al leer la carta)
 CREATE TABLE IF NOT EXISTS producto_fotos (
   producto_id  VARCHAR(20)  PRIMARY KEY REFERENCES productos(id) ON DELETE CASCADE,
@@ -286,6 +289,46 @@ CREATE TABLE IF NOT EXISTS resenas (
   fecha              TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
+-- Inventario: cada entrada o salida de un producto. El stock NO se guarda aparte:
+-- se calcula sumando los movimientos (así no hay datos que se contradigan: 3FN)
+CREATE TABLE IF NOT EXISTS movimientos_stock (
+  id                 SERIAL       PRIMARY KEY,
+  producto_id        VARCHAR(20)  NOT NULL REFERENCES productos(id),
+  cantidad           INTEGER      NOT NULL CHECK (cantidad <> 0),        -- + entra, - sale
+  motivo             VARCHAR(8)   NOT NULL CHECK (motivo IN ('ingreso', 'venta', 'merma', 'ajuste')),
+  comprobante_id     VARCHAR(20)  REFERENCES comprobantes(id),           -- la venta que lo descontó
+  nota               VARCHAR(100),
+  fecha              TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  CHECK (motivo <> 'venta' OR comprobante_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_movimientos_producto ON movimientos_stock (producto_id);
+
+-- =====================================================================
+-- 6. CONTROL DE ADMINISTRACIÓN
+-- =====================================================================
+
+-- Bitácora: quién hizo qué y cuándo (cobros, pedidos, mesas, stock, carta, ingresos...)
+CREATE TABLE IF NOT EXISTS bitacora (
+  id                 BIGSERIAL    PRIMARY KEY,
+  fecha              TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  usuario_id         INTEGER      REFERENCES usuarios(id),             -- NULL = cliente o sistema
+  origen             VARCHAR(8)   NOT NULL CHECK (origen IN ('personal', 'cliente', 'sistema')),
+  accion             VARCHAR(20)  NOT NULL,
+  detalle            VARCHAR(300) NOT NULL,
+  CHECK (origen <> 'personal' OR usuario_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_bitacora_fecha ON bitacora (fecha DESC);
+
+-- Cierre de caja (arqueo): se guarda solo lo que se CONTÓ. Lo esperado sale de los pagos de ese día
+CREATE TABLE IF NOT EXISTS cierres_caja (
+  id                 SERIAL       PRIMARY KEY,
+  dia                DATE         NOT NULL,
+  usuario_id         INTEGER      NOT NULL REFERENCES usuarios(id),
+  efectivo_contado   NUMERIC(10,2) NOT NULL CHECK (efectivo_contado >= 0),
+  nota               VARCHAR(200),
+  creado             TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
 -- =====================================================================
 -- 7. DATOS DE LOS CATÁLOGOS
 -- =====================================================================
@@ -307,8 +350,10 @@ UPDATE estados_comanda SET descripcion = 'Pagado, en cola de cocina' WHERE codig
 UPDATE estados_comanda SET descripcion = 'Listo' WHERE codigo = 'listo';
 INSERT INTO roles (codigo, nombre) VALUES ('admin', 'Administración'), ('caja', 'Caja'), ('cocina', 'Cocina'),
   ('mozo', 'Mozo'), ('delivery', 'Delivery') ON CONFLICT (codigo) DO NOTHING;
-INSERT INTO distritos_reparto (nombre) VALUES ('San Miguel'), ('Magdalena del Mar'), ('Pueblo Libre')
+INSERT INTO distritos_reparto (nombre) VALUES ('Cercado de Arequipa'), ('Yanahuara'), ('Cayma'), ('José Luis Bustamante y Rivero')
   ON CONFLICT (nombre) DO NOTHING;
+-- El local está en Arequipa: los distritos de Lima de versiones anteriores quedan inactivos
+UPDATE distritos_reparto SET activo = (nombre IN ('Cercado de Arequipa', 'Yanahuara', 'Cayma', 'José Luis Bustamante y Rivero'));
 
 -- =====================================================================
 -- 8. VISTAS (los importes se calculan, no se guardan)
@@ -394,6 +439,27 @@ JOIN comprobantes c  ON c.id = pg.comprobante_id
 JOIN metodos_pago mp ON mp.id = pg.metodo_pago_id
 GROUP BY 1, 2;
 
+-- Stock actual de los productos con control (suma de movimientos)
+CREATE OR REPLACE VIEW v_stock AS
+SELECT p.id, p.nombre, c.nombre AS categoria,
+       COALESCE(SUM(m.cantidad), 0)::INTEGER AS stock,
+       MAX(m.fecha) AS ultimo_movimiento
+FROM productos p
+JOIN categorias c ON c.id = p.categoria_id
+LEFT JOIN movimientos_stock m ON m.producto_id = p.id
+WHERE p.activo AND p.controla_stock
+GROUP BY p.id, p.nombre, c.nombre;
+
+-- Cierres de caja con el efectivo esperado (calculado de los pagos del día) y la diferencia
+CREATE OR REPLACE VIEW v_cierres_caja AS
+SELECT ci.id, ci.dia, u.nombre AS usuario, ci.efectivo_contado,
+       COALESCE((SELECT SUM(pg.monto) FROM pagos pg
+                 JOIN comprobantes c ON c.id = pg.comprobante_id
+                 JOIN metodos_pago mp ON mp.id = pg.metodo_pago_id
+                 WHERE mp.nombre = 'Efectivo' AND (c.fecha_emision AT TIME ZONE 'America/Lima')::DATE = ci.dia), 0) AS efectivo_esperado,
+       ci.nota, ci.creado
+FROM cierres_caja ci JOIN usuarios u ON u.id = ci.usuario_id;
+
 -- Carta para mostrar (con categoría y etiquetas)
 CREATE OR REPLACE VIEW v_carta AS
 SELECT p.id, c.nombre AS categoria, p.nombre, p.descripcion, p.precio, p.disponible,
@@ -419,7 +485,7 @@ DECLARE t TEXT;
 BEGIN
   FOREACH t IN ARRAY ARRAY['tipos_documento', 'tipos_comprobante', 'metodos_pago', 'estados_comanda', 'estados_mesa', 'mesas',
     'categorias', 'productos', 'producto_fotos', 'etiquetas', 'producto_etiquetas', 'clientes', 'series',
-    'comprobantes', 'pagos', 'comandas', 'comanda_items', 'solicitudes', 'resenas', 'distritos_reparto', 'pedidos_web', 'roles', 'usuarios', 'clientes_web'] LOOP
+    'comprobantes', 'pagos', 'comandas', 'comanda_items', 'solicitudes', 'resenas', 'distritos_reparto', 'pedidos_web', 'roles', 'usuarios', 'clientes_web', 'movimientos_stock', 'bitacora', 'cierres_caja'] LOOP
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
       EXECUTE format('REVOKE ALL ON TABLE public.%I FROM anon', t);
@@ -428,7 +494,7 @@ BEGIN
       EXECUTE format('REVOKE ALL ON TABLE public.%I FROM authenticated', t);
     END IF;
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['v_comprobante_detalle', 'v_comprobantes', 'v_cierre_caja', 'v_carta', 'v_cocina', 'v_pedidos_web'] LOOP
+  FOREACH t IN ARRAY ARRAY['v_comprobante_detalle', 'v_comprobantes', 'v_cierre_caja', 'v_carta', 'v_cocina', 'v_pedidos_web', 'v_stock', 'v_cierres_caja'] LOOP
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
       EXECUTE format('REVOKE ALL ON public.%I FROM anon', t);
     END IF;
@@ -444,3 +510,5 @@ ALTER VIEW v_cierre_caja SET (security_invoker = on);
 ALTER VIEW v_carta SET (security_invoker = on);
 ALTER VIEW v_cocina SET (security_invoker = on);
 ALTER VIEW v_pedidos_web SET (security_invoker = on);
+ALTER VIEW v_stock SET (security_invoker = on);
+ALTER VIEW v_cierres_caja SET (security_invoker = on);

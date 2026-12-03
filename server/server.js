@@ -18,6 +18,9 @@
        POST   /api/fotos/:id {dataUrl}  -> subir foto (personal)
        DELETE /api/fotos/:id            -> quitar foto (personal)
        POST   /api/bot {mesa, mensaje, historial} -> respuesta del bot con IA (Ollama)
+       GET    /api/reporte?desde=AAAA-MM-DD&hasta=…   -> ventas del rango (solo Administración)
+       GET    /api/bitacora?desde=…&hasta=…           -> quién hizo qué y cuándo (solo Administración)
+       GET/POST /api/cierres {dia, contado, nota}     -> cierre de caja / arqueo (solo Administración)
    Variables de entorno: PORT, DATABASE_URL, CLAVE_PERSONAL (clave inicial de los usuarios), SESION_SECRETO, PUBLIC_URL,
                          OLLAMA_URL, OLLAMA_MODELO, OLLAMA_API_KEY (ver server/ollama.js) */
 import http from "node:http";
@@ -27,6 +30,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { aplicar, vistaPublica, vistaPedidoWeb, vistaPersonal, puede, historialClienteWeb, ACCIONES_PUBLICAS } from "../src/logica.js";
 import { MESAS, METODOS_ONLINE, ROLES } from "../src/data.js";
+import { resumenVentas, lineaComprobante, describirAccion, ACCIONES_BITACORA, rangoDias, diaPeru } from "../src/reportes.js";
 import { consultaActiva, puedeConsultar, consultarDocumento } from "./consulta.js";
 import { cifrarClave, verificarClave, crearToken, leerToken, bloqueado, registrarFallo, limpiarFallos } from "./seguridad.js";
 import { abrirBaseDeDatos } from "./db.js";
@@ -101,11 +105,21 @@ const mesaValida = (m) => (MESAS.includes(String(m || "")) ? String(m) : null);
 let cola = Promise.resolve();
 const enCola = (fn) => { const p = cola.then(fn, fn); cola = p.catch(() => {}); return p; };
 
-async function ejecutar(accion) {
+// Bitácora: cada acción queda registrada con quién la hizo (si falla el registro, la venta no se pierde)
+async function registrar(quien, accion, detalle) {
+  try {
+    await db.registrar({ usuarioId: quien && quien.id, origen: quien ? (quien.id ? "personal" : quien.origen || "cliente") : "sistema",
+      accion: ACCIONES_BITACORA[accion] || accion, detalle });
+  } catch (e) { console.error("Bitácora:", e.message); }
+}
+
+async function ejecutar(accion, quien) {
+  const antes = estado;
   const r = aplicar(estado, accion);          // reglas del negocio (lanza error si algo no cuadra)
   await db.guardar(accion, r.estado, r.resultado);   // primero la base de datos…
   estado = r.estado;                           // …y solo si se guardó, se actualiza la memoria
   difundir();
+  await registrar(quien, accion.tipo, describirAccion(accion, antes, r.resultado, r.estado));
   return r.resultado;
 }
 
@@ -142,7 +156,7 @@ async function pedidoWebPublico(res, accion) {
     cli = clientesWeb.find((x) => x.id === id);
   }
   if (cli) d.clienteWebId = cli.id;
-  const resultado = await enCola(() => ejecutar({ tipo: "pedidoWeb", datos: d }));
+  const resultado = await enCola(() => ejecutar({ tipo: "pedidoWeb", datos: d }, { origen: "cliente" }));
   if (cli && !nuevaCuenta) {   // actualiza sus datos guardados con los de este pedido
     await enCola(() => db.guardarClienteWeb(datosGuardar(cli.pinHash)));
     clientesWeb = await db.cargarClientesWeb();
@@ -210,9 +224,11 @@ const server = http.createServer(async (req, res) => {
       const u = usuarios.find((x) => x.usuario === nombre && x.activo);
       if (!u || !verificarClave(clave, u.claveHash)) {
         registrarFallo("u:" + nombre);
+        await registrar(null, "ingresoFallido", `Clave incorrecta para el usuario "${nombre.slice(0, 30)}"`);
         return json(res, 401, { error: "Usuario o clave incorrectos." });
       }
       limpiarFallos("u:" + nombre);
+      await registrar(u, "ingreso", `${u.nombre} ingresó (${ROLES[u.rol].nombre})`);
       return json(res, 200, { token: crearToken({ t: "u", id: u.id, rol: u.rol }, 30), usuario: usuarioPublico(u) });
     }
     if (ruta === "/api/yo") {
@@ -239,8 +255,11 @@ const server = http.createServer(async (req, res) => {
         } else if (!datos.id) return json(res, 400, { error: "Escribe una clave para el usuario nuevo." });
         const quedanAdmins = usuarios.filter((x) => x.rol === "admin" && x.activo && x.id !== datos.id).length + (datos.rol === "admin" && datos.activo ? 1 : 0);
         if (!quedanAdmins) return json(res, 400, { error: "Debe quedar al menos un usuario de Administración activo." });
+        const previo = usuarios.find((x) => x.id === datos.id);
         await enCola(() => db.guardarUsuario(datos));
         usuarios = await db.cargarUsuarios();
+        await registrar(u, "usuarios", !previo ? `Creó el usuario "${datos.usuario}" (${ROLES[datos.rol].nombre})`
+          : `Editó el usuario "${datos.usuario}"${previo.rol !== datos.rol ? ` · área ${ROLES[previo.rol].nombre} → ${ROLES[datos.rol].nombre}` : ""}${previo.activo !== datos.activo ? (datos.activo ? " · activado" : " · desactivado") : ""}${d.clave ? " · cambió la clave" : ""}`);
         difundir();   // cierra el tiempo real de usuarios desactivados
       }
       return json(res, 200, { usuarios: usuarios.map(usuarioPublico) });
@@ -314,8 +333,35 @@ const server = http.createServer(async (req, res) => {
           if (!METODOS_ONLINE.includes(d.pago && d.pago.metodo)) return json(res, 400, { error: "Método de pago no válido." });
         }
       }
-      const resultado = await enCola(() => ejecutar(accion));
+      const quien = personal ? usuario : { origen: "cliente" };
+      const resultado = await enCola(() => ejecutar(accion, quien));
       return json(res, 200, { estado: personal ? vistaPersonal(estado, usuario.rol) : vistaPublica(estado, mesaCliente), resultado });
+    }
+
+    /* ---------- control de Administración ---------- */
+    if (ruta === "/api/reporte" || ruta === "/api/bitacora" || ruta === "/api/cierres") {
+      const u = sesion(req, url);
+      if (!u || u.rol !== "admin") return json(res, 403, { error: "Solo Administración." });
+      const hoy = diaPeru();
+      const dia = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v || "") ? v : hoy);
+      const desde = dia(url.searchParams.get("desde")), hasta = dia(url.searchParams.get("hasta") || desde);
+      const { inicio, fin } = rangoDias(desde <= hasta ? desde : hasta, desde <= hasta ? hasta : desde);
+      if (ruta === "/api/reporte") {
+        const comps = await db.ventas(inicio, fin);
+        return json(res, 200, { desde, hasta, resumen: resumenVentas(comps), comprobantes: comps.map(lineaComprobante) });
+      }
+      if (ruta === "/api/bitacora") return json(res, 200, { desde, hasta, registros: await db.bitacora(inicio, fin, 1000) });
+      if (req.method === "POST") {
+        const d = await leerCuerpo(req, 5000);
+        const contado = Math.round(Number(d.contado) * 100) / 100;
+        if (!(contado >= 0 && contado < 1e7)) return json(res, 400, { error: "Escribe el efectivo contado." });
+        const diaCierre = dia(d.dia);
+        await db.guardarCierre({ dia: diaCierre, usuarioId: u.id, contado, nota: String(d.nota || "").slice(0, 200) });
+        const c = (await db.cierres(1))[0] || {};
+        const dif = Math.round((contado - (c.esperado || 0)) * 100) / 100;
+        await registrar(u, "cierre", `Cierre de caja del ${diaCierre}: contó S/ ${contado.toFixed(2)}, esperado S/ ${(c.esperado || 0).toFixed(2)}, ${dif === 0 ? "cuadra" : dif > 0 ? `sobra S/ ${dif.toFixed(2)}` : `falta S/ ${(-dif).toFixed(2)}`}`);
+      }
+      return json(res, 200, { cierres: await db.cierres(60) });
     }
 
     const foto = ruta.match(/^\/api\/fotos\/([^/]+)$/);
@@ -344,6 +390,7 @@ const server = http.createServer(async (req, res) => {
       estado = { ...estado, productos: estado.productos.map((p) => (p.id === id ? { ...p, foto: nuevaUrl } : p)) };
       if (db.guardarTodo) await db.guardarTodo(estado);
       difundir();
+      await registrar(u, "fijarFoto", `${nuevaUrl ? "Cambió" : "Quitó"} la foto de "${(estado.productos.find((p) => p.id === id) || {}).nombre || id}"`);
       return json(res, 200, { estado });
     }
 

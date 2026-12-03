@@ -13,6 +13,7 @@ import VistaCliente, { ElegirMesa } from "./vistas/Cliente.jsx";
 import VistaDelivery from "./vistas/Delivery.jsx";
 import { PaginaPedido, SeguirPedido } from "./vistas/PedidoWeb.jsx";
 import VistaUsuarios from "./vistas/Usuarios.jsx";
+import VistaPanel from "./vistas/Panel.jsx";
 import ModalTicket from "./components/Ticket.jsx";
 
 /* Rutas por hash:
@@ -22,7 +23,7 @@ import ModalTicket from "./components/Ticket.jsx";
    #seguir-ABC123 -> seguimiento de un pedido por internet
    #mozo, #cocina, #caja, #delivery, #comprobantes, #productos, #qr, #usuarios -> personal
    Cada usuario entra con su usuario y clave y solo ve las pantallas de su área (ROLES en data.js). */
-const VISTAS = [["mozo", "Mozo"], ["cocina", "Cocina"], ["caja", "Caja"], ["delivery", "Delivery"], ["comprobantes", "Comprobantes"],
+const VISTAS = [["panel", "Panel"], ["mozo", "Mozo"], ["cocina", "Cocina"], ["caja", "Caja"], ["delivery", "Delivery"], ["comprobantes", "Comprobantes"],
   ["productos", "Carta"], ["qr", "Mesas y QR"], ["usuarios", "Usuarios"]];
 // Pestaña donde cada área ve sus alertas
 const TAB_ALERTAS = { admin: "mozo", mozo: "mozo", caja: "caja", cocina: "cocina", delivery: "delivery" };
@@ -102,6 +103,7 @@ export default function App() {
       </header>
 
       <main className={"no-print" + (vista === "cocina" ? " oscuro" : "")}>
+        {vista === "panel" && <VistaPanel pos={pos} />}
         {vista === "mozo" && <VistaMozo pos={pos} alertas={alertas} />}
         {vista === "cocina" && <VistaCocina pos={pos} />}
         {vista === "caja" && <VistaCaja pos={pos} onEmitido={setVerTicket} />}

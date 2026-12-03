@@ -1,13 +1,13 @@
 import React, { useState, useEffect } from "react";
 import { MESAS } from "../data.js";
 import { soles, calcularTotales, consolidar, minutosDesde, categoriasDe } from "../utils.js";
-import { ESTADOS_MESA, estadoMesa } from "../logica.js";
+import { ESTADOS_MESA, estadoMesa, enVenta } from "../logica.js";
 import { SONIDOS } from "../useAlertasMozo.js";
 
 /* Vista del mozo: alertas (pedidos listos, pedidos por QR, llamados) y toma de pedidos en mesa */
 export default function VistaMozo({ pos, alertas }) {
   const [mesa, setMesa] = useState("1");
-  const productos = pos.productos.filter((p) => p.disponible);
+  const productos = pos.productos.filter(enVenta);
   const categorias = categoriasDe(productos);
   const [catElegida, setCat] = useState(null);
   const cat = categorias.includes(catElegida) ? catElegida : categorias[0];
@@ -44,9 +44,10 @@ export default function VistaMozo({ pos, alertas }) {
   const cambiarCant = (id, d) =>
     setCarrito((c) => c.map((i) => (i.id === id ? { ...i, cant: i.cant + d } : i)).filter((i) => i.cant > 0));
 
-  const enviar = () => {
+  const enviar = async () => {
     if (!carrito.length) return;
-    pos.enviarACocina(mesa, carrito, nota.trim(), "mozo");
+    try { await pos.enviarACocina(mesa, carrito, nota.trim(), "mozo"); }
+    catch (e) { setAviso(e.message); setTimeout(() => setAviso(""), 4000); return; }
     setAviso(`Pedido de mesa ${mesa} registrado: pasa a cocina cuando se cobre en caja`);
     setCarrito([]); setNota("");
     setTimeout(() => setAviso(""), 2500);

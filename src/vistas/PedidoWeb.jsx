@@ -6,6 +6,7 @@ import Logo from "../components/Logo.jsx";
 import FormComprobante, { DATOS_VACIOS } from "../components/FormComprobante.jsx";
 import ModalTicket from "../components/Ticket.jsx";
 import Bot from "../components/Bot.jsx";
+import { enVenta, conStock, STOCK_BAJO } from "../logica.js";
 
 /* PÁGINA DE PEDIDOS POR INTERNET  (#pedir)
    Delivery o recojo en el local. Se paga al pedir y el pedido pasa directo a cocina.
@@ -16,7 +17,7 @@ const guardar = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } 
 const ENTREGA_VACIA = { tipo: "delivery", nombre: "", telefono: "", distrito: DISTRITOS_REPARTO[0], direccion: "", referencia: "" };
 
 export function PaginaPedido({ pos, ir }) {
-  const productos = pos.productos.filter((p) => p.disponible);
+  const productos = pos.productos.filter(enVenta);
   const categorias = categoriasDe(productos);
   const [catElegida, setCat] = useState(null);
   const cat = categorias.includes(catElegida) ? catElegida : categorias[0];
@@ -303,7 +304,7 @@ export function PaginaPedido({ pos, ir }) {
             <article key={p.id} className="plato-card">
               <button className="plato-abrir" onClick={() => setDetalle(p)} aria-label={`Ver ${p.nombre}`}>
                 <Plato arte={p.arte} foto={p.foto} size={84} />
-                <span className="plato-txt"><b>{p.nombre}</b><small>{p.desc}</small><em>{soles(p.precio)}</em></span>
+                <span className="plato-txt"><b>{p.nombre}</b><small>{p.desc}</small><em>{soles(p.precio)}</em>{conStock(p) && p.stock <= STOCK_BAJO && <span className="quedan">¡Quedan {p.stock}!</span>}</span>
               </button>
               <button className="mas" onClick={() => agregar(p)} aria-label={`Agregar ${p.nombre}`}>+</button>
             </article>

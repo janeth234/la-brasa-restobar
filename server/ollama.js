@@ -1,3 +1,4 @@
+import { enVenta } from "../src/logica.js";
 /* Conexión del bot con Ollama (IA).
    - Ollama en tu PC:  instala Ollama y ejecuta  `ollama pull llama3.2`  (no necesita configuración)
    - Ollama Cloud:     OLLAMA_URL=https://ollama.com  OLLAMA_API_KEY=tu_clave  OLLAMA_MODELO=gpt-oss:120b
@@ -67,14 +68,14 @@ const ESQUEMA = {
 const ESTADOS = { nuevo: "pagado, en cola de cocina", preparando: "en preparación", listo: "listo para servir", entregado: "entregado" };
 
 export function instrucciones(estado, mesa) {
-  const carta = estado.productos.filter((p) => p.disponible)
+  const carta = estado.productos.filter(enVenta)
     .map((p) => `${p.id} | ${p.nombre} | ${p.cat} | S/ ${p.precio.toFixed(2)} | ${p.desc}`).join("\n");
   const pedidosMesa = estado.comandas.filter((c) => c.mesa === mesa);
   const pedidos = pedidosMesa.length
     ? pedidosMesa.map((c, i) => `Pedido ${i + 1} (${c.comprobanteId ? ESTADOS[c.estado] || c.estado : "PENDIENTE DE PAGO"}): ${c.items.map((x) => `${x.cant} ${x.nombre}`).join(", ")}`).join("\n")
     : "Todavía no ha pedido nada.";
   const total = calcularTotales(consolidar(pedidosMesa.filter((c) => !c.comprobanteId))).total;
-  return `Eres el asistente virtual de ${EMISOR.nombreComercial}, un restobar en Lima, Perú. Atiendes desde su celular al cliente de la mesa ${mesa}.
+  return `Eres el asistente virtual de ${EMISOR.nombreComercial}, un restobar en Arequipa, Perú. Atiendes desde su celular al cliente de la mesa ${mesa}.
 Responde SIEMPRE en español, amable, cercano y BREVE (máximo 3 oraciones). Usa SOLO la información de abajo.
 Nunca inventes productos, precios, promociones ni datos. Si no sabes algo, dilo y sugiere llamar al mozo.
 No tomes pedidos de productos que no estén en la carta. No hables de temas ajenos al restobar.
@@ -126,7 +127,7 @@ export async function preguntarOllama(estado, mesa, mensaje, historial = []) {
   const j = leerJSON((datos.message && datos.message.content) || "");
 
   // Validar lo que devolvió el modelo: solo productos reales y disponibles
-  const disponibles = new Map(estado.productos.filter((p) => p.disponible).map((p) => [p.id, p]));
+  const disponibles = new Map(estado.productos.filter(enVenta).map((p) => [p.id, p]));
   const texto = String(j.texto || "").trim().slice(0, 700);
   if (!texto) throw new Error("Respuesta vacía de Ollama");
   return {
